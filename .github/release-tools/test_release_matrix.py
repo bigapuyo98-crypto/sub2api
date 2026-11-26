@@ -108,18 +108,34 @@ class ReleaseMatrixTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             release.verify(args)
 
-    def test_linux_context_preserves_binary_executable_mode(self):
+    def test_linux_context_preserves_binary_and_fallback_price_cards(self):
         args = self.fixture_artifacts()
         Path('Dockerfile.goreleaser').write_text('FROM scratch\nCOPY sub2api /sub2api\n')
         Path('deploy').mkdir()
         Path('deploy/docker-entrypoint.sh').write_text('#!/bin/sh\nexec /app/sub2api\n')
-        Path('backend/resources').mkdir()
-        Path('backend/resources/data').write_text('fixture')
+        catalog_path = Path('backend/resources/model-pricing/model_prices_and_context_window.json')
+        catalog_path.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / catalog_path, catalog_path)
         release.contexts(args)
+        expected_rates = {
+            'input_cost_per_token': 3e-6,
+            'output_cost_per_token': 15e-6,
+            'cache_read_input_token_cost': 0.15e-6,
+            'input_cost_per_token_priority': 5.4e-6,
+            'output_cost_per_token_priority': 27e-6,
+            'cache_read_input_token_cost_priority': 0.27e-6,
+        }
         for arch in ('amd64', 'arm64'):
-            binary = Path('contexts') / arch / 'sub2api'
-            self.assertEqual(binary.read_bytes(), b'fixture')
-            self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
+            with self.subTest(arch=arch):
+                context = Path('contexts') / arch
+                binary = context / 'sub2api'
+                self.assertEqual(binary.read_bytes(), b'fixture')
+                self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
+                bundled = (context / catalog_path).read_bytes()
+                self.assertEqual(bundled, catalog_path.read_bytes())
+                cards = json.loads(bundled)
+                for model in ('gemini-4-neon', 'gemini-4-neon-xhigh'):
+                    self.assertEqual({key: cards[model][key] for key in expected_rates}, expected_rates, model)
 
     def test_plan_requires_a_tag_for_publication(self):
         args = argparse.Namespace(ref='main', dry_run=False, simple=False)
