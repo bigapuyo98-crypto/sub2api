@@ -13,6 +13,8 @@
 
 1. 核对最新 OpenAI、Anthropic、Google 型号（优先 Gemini）和实际对外使用的别名。对比官方价、远端目录、本文件和部署的持久化覆盖；只有缺价或费率不符才改。官方注明促销截止日期的费率，到期需重新核价。
 2. 将经核实的补缺项纳入本文件。跑 `python -m unittest discover -s .github/release-tools -p 'test_release_matrix.py'`（仓库根目录，Linux CI 环境）。`release-helpers` 测试核对 amd64、arm64 构建上下文中的完整价表，以及 Neon 两个名称的 Standard/Priority 单价。以后新增补缺项，同步增加对应验收。
-3. 发布后用新镜像的不可变 digest 核查 `/app/resources/model-pricing/model_prices_and_context_window.json` 确实含所需价卡。按**本机 → Mac mini → 腾讯云硅谷**逐台更新；每台核对数据卷中的 override、容器健康、有效价格及有流量时的新账单，再更新下一台。只有配置/算法实测、尚无真实请求时，要分开报告。补价不自动追扣历史账单。
+3. 发布时按新镜像的不可变 digest 核查 `/app/resources/model-pricing/model_prices_and_context_window.json` 是否含所需价卡。部署后核对各端持久化 override 和有效价格；有真实新账单再对账，不自动追扣历史。
 
-普通分支推送跑 CI，不发布镜像。推送符合要求的 `v*` 标签或对已有标签手动运行 `Release` 可发布到 GHCR。[默认 Compose](../../../deploy/docker-compose.yml) 使用 `weishaw/sub2api:latest`；生产部署应显式指定自己的 GHCR 镜像和已验收的 digest。发布镜像本身不会替换正在运行的容器。
+普通分支推送只跑 CI。用 `v*` 版本标签或对已有标签手动运行 `Release` 将 amd64、arm64 双架构镜像推送到 GHCR，让 `ghcr.io/bigapuyo98-crypto/sub2api:latest` 指向新版。
+
+本机、Mac mini（`launchd: local.sub2api.daily-update`）和腾讯云硅谷（`systemd: sub2api-daily-update.timer`）每天北京时间 **03:00 各自检查一次**，不互相等待。[更新脚本](../../../deploy/daily-image-update.sh) 比较正在运行的镜像与拉取结果；相同就退出，不同才用原 Compose 配置重建 `sub2api` 并等健康检查，不更新数据库或 Redis。仓库默认 Compose 仍用官方镜像，不会替未启用任务的其他机器自动更新。
