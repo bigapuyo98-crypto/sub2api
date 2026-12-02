@@ -436,6 +436,242 @@ func TestOpenAIGatewayService_StateRecoveryBudgetSurvivesOtherRetries(t *testing
 	}
 }
 
+const stateRecoveryEncryptedMessage = "The encrypted content gAAA_fixture could not be verified. Reason: Encrypted content could not be decrypted or parsed. [trace_id=fixture code=30000]"
+const stateRecoveryMissingPairMessage = "Item 'msg_history' of type 'message' was provided without its required 'reasoning' item: 'rs_missing'."
+
+func stateRecoverySSEBody(body string) *http.Response {
+	resp := stateRecoveryResponse(http.StatusOK, body)
+	resp.Header.Set("Content-Type", "text/event-stream")
+	return resp
+}
+
+func stateRecoverySSEFailed(message string) string {
+	return fmt.Sprintf("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_fail_fixture\",\"status\":\"failed\",\"created_at\":1700000000,\"error\":{\"type\":\"invalid_request_error\",\"code\":\"30000\",\"message\":%q}}}\n\n", message)
+}
+
+func stateRecoveryStreamingInput(t *testing.T) []byte {
+	t.Helper()
+	body, err := sjson.SetBytes([]byte(stateRecoveryInput), "stream", true)
+	require.NoError(t, err)
+	return body
+}
+
+func requireStateRecoveryInlineReplay(t *testing.T, retry []byte) {
+	t.Helper()
+	for _, path := range []string{"input.0.id", "input.1.id", "input.2.id", "input.0.encrypted_content"} {
+		require.False(t, gjson.GetBytes(retry, path).Exists(), path)
+	}
+	require.Equal(t, "keep reasoning summary", gjson.GetBytes(retry, "input.0.summary.0.text").String())
+	require.Equal(t, "keep answer", gjson.GetBytes(retry, "input.1.content.0.text").String())
+	require.Equal(t, "9007199254740993", gjson.GetBytes(retry, "input.1.content.0.nonce").Raw)
+	require.Equal(t, "call_shared", gjson.GetBytes(retry, "input.2.call_id").String())
+	require.Equal(t, `{"n":9007199254740993}`, gjson.GetBytes(retry, "input.2.arguments").String())
+	require.Equal(t, "call_shared", gjson.GetBytes(retry, "input.3.call_id").String())
+	require.Equal(t, "keep tool result", gjson.GetBytes(retry, "input.3.output").String())
+	require.JSONEq(t, gjson.Get(stateRecoveryInput, "tools").Raw, gjson.GetBytes(retry, "tools").Raw)
+}
+
+func TestOpenAIGatewayService_StateRecoverySSEPreOutput(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, sse string
+		}{
+			{"responseFailed", stateRecoverySSEFailed(stateRecoveryEncryptedMessage)},
+			{"bareError", fmt.Sprintf("event: error\ndata: {\"type\":\"error\",\"code\":\"30000\",\"message\":%q}\n\n", "[hub-] "+stateRecoveryEncryptedMessage)},
+			{"metadataThenFailed", "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_fail_metadata\",\"model\":\"gpt-5.4-mini\"}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_fail_metadata\",\"model\":\"gpt-5.4-mini\"}}\n\n" + stateRecoverySSEFailed(stateRecoveryEncryptedMessage)},
+			{"decryptOnly", stateRecoverySSEFailed("Encrypted content could not be decrypted or parsed.")},
+			{"crossResource", stateRecoverySSEFailed(gjson.Get(crossResourceStateError, "error.message").String())},
+		} {
+			t.Run(fmt.Sprintf("%s/passthrough=%v", tc.name, passthrough), func(t *testing.T) {
+				failed := stateRecoverySSEBody(tc.sse)
+				tracked := &passthroughCloseTrackingReadCloser{Reader: failed.Body}
+				failed.Body = tracked
+				svc, c, account, upstream, recorder := newStateRecoveryForward(t, passthrough, failed, stateRecoveryStreamSuccess())
+				result, err := svc.Forward(context.Background(), c, account, stateRecoveryStreamingInput(t))
+
+				require.Len(t, upstream.requests, 2)
+				require.True(t, tracked.closed)
+				require.NoError(t, err)
+				requireStateRecoveryInlineReplay(t, upstream.bodies[1])
+				require.Equal(t, http.StatusOK, recorder.Code)
+				out := recorder.Body.String()
+				require.Contains(t, out, "resp_recovered")
+				require.Equal(t, 1, strings.Count(out, "event: response.created"))
+				for _, leaked := range []string{"resp_fail_", "response.in_progress", "response.failed", "code=30000", "[hub-]", "could not be verified", "could not be decrypted", "different Azure"} {
+					require.NotContains(t, out, leaked)
+				}
+				require.Equal(t, "gpt-5", result.UpstreamResponseModel)
+				require.False(t, result.UpstreamResponseModelConflict, "失败尝试的元数据不能参与成功响应的计费模型选择")
+				require.Equal(t, 7, result.Usage.InputTokens)
+				require.Equal(t, 3, result.Usage.OutputTokens)
+			})
+		}
+	}
+}
+
+func TestOpenAIGatewayService_StateRecoverySSEMissingReasoningPair(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, tc := range []struct {
+			name     string
+			failures int
+		}{
+			{"recoverOnce", 1},
+			{"secondPairStops", 2},
+		} {
+			t.Run(fmt.Sprintf("%s/passthrough=%v", tc.name, passthrough), func(t *testing.T) {
+				responses := make([]*http.Response, 0, tc.failures+1)
+				for range tc.failures {
+					responses = append(responses, stateRecoverySSEBody(stateRecoverySSEFailed(stateRecoveryMissingPairMessage)))
+				}
+				responses = append(responses, stateRecoveryStreamSuccess())
+				svc, c, account, upstream, recorder := newStateRecoveryForward(t, passthrough, responses...)
+				body, err := sjson.SetBytes(stateRecoveryStreamingInput(t), "store", false)
+				require.NoError(t, err)
+				_, err = svc.Forward(context.Background(), c, account, body)
+
+				require.Len(t, upstream.requests, 2)
+				for _, path := range []string{"input.0.id", "input.1.id", "input.2.id"} {
+					require.False(t, gjson.GetBytes(upstream.bodies[1], path).Exists(), path)
+				}
+				require.Equal(t, "fixture-cipher", gjson.GetBytes(upstream.bodies[1], "input.0.encrypted_content").String())
+				if tc.failures == 1 {
+					require.NoError(t, err)
+					require.Contains(t, recorder.Body.String(), "resp_recovered")
+					require.NotContains(t, recorder.Body.String(), stateRecoveryMissingPairMessage)
+				} else {
+					require.Error(t, err)
+					require.Len(t, upstream.responses, 1)
+					require.Contains(t, recorder.Body.String(), "event: response.failed")
+					require.Contains(t, recorder.Body.String(), stateRecoveryMissingPairMessage)
+					require.NotContains(t, recorder.Body.String(), "resp_recovered")
+				}
+			})
+		}
+	}
+}
+
+func TestOpenAIGatewayService_StateRecoverySSEExhaustionAndBoundaries(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprintf("passthrough=%v", passthrough), func(t *testing.T) {
+			t.Run("exhaustion", func(t *testing.T) {
+				responses := make([]*http.Response, 0, 5)
+				for attempt := 1; attempt <= 4; attempt++ {
+					message := fmt.Sprintf("%s attempt-%d", stateRecoveryEncryptedMessage, attempt)
+					responses = append(responses, stateRecoverySSEBody(stateRecoverySSEFailed(message)))
+				}
+				responses = append(responses, stateRecoveryStreamSuccess())
+				svc, c, account, upstream, recorder := newStateRecoveryForward(t, passthrough, responses...)
+				_, err := svc.Forward(context.Background(), c, account, stateRecoveryStreamingInput(t))
+
+				require.Error(t, err)
+				require.Len(t, upstream.requests, 4)
+				require.Len(t, upstream.responses, 1)
+				out := recorder.Body.String()
+				require.Contains(t, out, "event: response.failed")
+				require.Contains(t, out, "attempt-4")
+				require.NotContains(t, out, "attempt-1")
+				require.NotContains(t, out, "resp_recovered")
+			})
+			t.Run("nonTargetSSE", func(t *testing.T) {
+				failed := stateRecoverySSEFailed("Invalid parameter: temperature")
+				svc, c, account, upstream, recorder := newStateRecoveryForward(t, passthrough, stateRecoverySSEBody(failed), stateRecoveryStreamSuccess())
+				_, err := svc.Forward(context.Background(), c, account, stateRecoveryStreamingInput(t))
+
+				require.Error(t, err)
+				require.Len(t, upstream.requests, 1)
+				require.Equal(t, failed, recorder.Body.String())
+			})
+			t.Run("postOutputNoRetry", func(t *testing.T) {
+				delta := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
+				failed := stateRecoverySSEBody(delta + stateRecoverySSEFailed(stateRecoveryEncryptedMessage))
+				svc, c, account, upstream, recorder := newStateRecoveryForward(t, passthrough, failed, stateRecoveryStreamSuccess())
+				_, err := svc.Forward(context.Background(), c, account, stateRecoveryStreamingInput(t))
+
+				require.Error(t, err)
+				require.Len(t, upstream.requests, 1)
+				require.Contains(t, recorder.Body.String(), `"delta":"partial"`)
+				require.Contains(t, recorder.Body.String(), stateRecoveryEncryptedMessage)
+				require.NotContains(t, recorder.Body.String(), "resp_recovered")
+			})
+			t.Run("cancellation", func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				failed := stateRecoverySSEBody(stateRecoverySSEFailed(stateRecoveryEncryptedMessage))
+				failed.Body = &stateRecoveryCancelBody{Reader: failed.Body, cancel: cancel}
+				svc, c, account, upstream, recorder := newStateRecoveryForward(t, passthrough, failed, stateRecoveryStreamSuccess())
+				_, err := svc.Forward(ctx, c, account, stateRecoveryStreamingInput(t))
+
+				require.ErrorIs(t, err, context.Canceled)
+				require.Len(t, upstream.requests, 1)
+				require.Empty(t, recorder.Body.String())
+			})
+		})
+	}
+}
+
+func TestOpenAIGatewayService_StateRecoverySSEToJSONAndNonStreamFailed(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, tc := range []struct {
+			name   string
+			failed *http.Response
+		}{
+			{"sseToJSON", stateRecoverySSEBody(stateRecoverySSEFailed(stateRecoveryEncryptedMessage))},
+			{"failedJSON", stateRecoveryResponse(http.StatusOK, `{"id":"resp_json_fail","object":"response","status":"failed","output":[],"error":{"code":"30000","message":"The encrypted content gAAA could not be verified. Reason: Encrypted content could not be decrypted or parsed."}}`)},
+		} {
+			t.Run(fmt.Sprintf("%s/passthrough=%v", tc.name, passthrough), func(t *testing.T) {
+				svc, c, account, upstream, recorder := newStateRecoveryForward(t, passthrough, tc.failed, stateRecoverySuccess())
+				result, err := svc.Forward(context.Background(), c, account, []byte(stateRecoveryInput))
+
+				require.Len(t, upstream.requests, 2)
+				require.NoError(t, err)
+				requireStateRecoveryInlineReplay(t, upstream.bodies[1])
+				require.Equal(t, http.StatusOK, recorder.Code)
+				require.Contains(t, recorder.Header().Get("Content-Type"), "application/json")
+				require.Equal(t, "resp_recovered", gjson.Get(recorder.Body.String(), "id").String())
+				require.NotContains(t, recorder.Body.String(), "could not be verified")
+				require.Equal(t, 7, result.Usage.InputTokens)
+				require.Equal(t, 3, result.Usage.OutputTokens)
+			})
+		}
+	}
+}
+
+func TestOpenAIGatewayService_StateRecoverySSELineageExplicitSession(t *testing.T) {
+	testStateRecoveryLineageExplicitSession(t, stateRecoverySSEBody(stateRecoverySSEFailed(stateRecoveryEncryptedMessage)))
+}
+
+func TestOpenAIGatewayService_StateRecoveryHTTP400LineageExplicitSession(t *testing.T) {
+	testStateRecoveryLineageExplicitSession(t, stateRecoveryResponse(http.StatusBadRequest, encryptedReplayStateError))
+}
+
+func testStateRecoveryLineageExplicitSession(t *testing.T, failed *http.Response) {
+	t.Helper()
+	svc, c, account, upstream, recorder := newStateRecoveryForward(t, false, failed, stateRecoveryStreamSuccess(), stateRecoveryStreamSuccess())
+	body, err := sjson.SetBytes(stateRecoveryStreamingInput(t), "prompt_cache_key", "kettu-workflow-session-1")
+	require.NoError(t, err)
+	_, err = svc.Forward(context.Background(), c, account, body)
+
+	require.Len(t, upstream.requests, 2)
+	require.NoError(t, err)
+	require.Contains(t, recorder.Body.String(), "resp_recovered")
+	require.Equal(t, "fixture-cipher", gjson.GetBytes(upstream.bodies[0], "input.0.encrypted_content").String())
+	requireStateRecoveryInlineReplay(t, upstream.bodies[1])
+
+	nextRecorder := httptest.NewRecorder()
+	next, _ := gin.CreateTestContext(nextRecorder)
+	next.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	SetOpenAIClientTransport(next, OpenAIClientTransportHTTP)
+	nextBody := []byte(`{"model":"gpt-5","stream":true,"store":true,"prompt_cache_key":"kettu-workflow-session-1","input":[{"type":"reasoning","id":"rs_history","encrypted_content":"fixture-cipher","summary":[{"type":"summary_text","text":"old summary"}]},{"type":"reasoning","id":"rs_fresh","encrypted_content":"fresh-valid-cipher","summary":[{"type":"summary_text","text":"fresh summary"}]},{"role":"user","content":"new question"}]}`)
+	_, err = svc.Forward(context.Background(), next, account, nextBody)
+
+	require.NoError(t, err)
+	require.Len(t, upstream.requests, 3)
+	require.Contains(t, nextRecorder.Body.String(), "resp_recovered")
+	require.False(t, gjson.GetBytes(upstream.bodies[2], "input.0.encrypted_content").Exists())
+	require.Equal(t, "old summary", gjson.GetBytes(upstream.bodies[2], "input.0.summary.0.text").String())
+	require.Equal(t, "fresh-valid-cipher", gjson.GetBytes(upstream.bodies[2], "input.1.encrypted_content").String())
+}
+
 func TestStripOpenAIResponsesInlineState_CustomToolCallAndEmptyReasoning(t *testing.T) {
 	body := []byte(`{"model":"gpt-5","input":[{"type":"reasoning","id":"rs_only","encrypted_content":"cipher"},{"type":"custom_tool_call","id":"ctc_1","call_id":"call_c","name":"shell","input":"echo hi"}]}`)
 	rewritten, changed, err := stripOpenAIResponsesInlineState(body)

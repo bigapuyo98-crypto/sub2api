@@ -352,20 +352,122 @@ const maxOpenAIResponsesStateRetries = 3
 // 中转商对跨资源绑定的 Responses 状态报错可能省略 error.code，因此需结合完整资源归属语义判定，
 // 避免与普通 item-not-found、鉴权或其他 400 混淆。
 func isOpenAIResponsesStateRecoveryError(status int, responseBody []byte) bool {
-	if status != http.StatusBadRequest {
-		return false
+	return status == http.StatusBadRequest && isOpenAIResponsesStateRecoveryPayload(responseBody)
+}
+
+func extractOpenAIResponsesErrorCode(payload []byte) string {
+	if code := extractUpstreamErrorCode(payload); code != "" {
+		return code
 	}
-	if extractUpstreamErrorCode(responseBody) == "invalid_encrypted_content" {
+	if code := strings.TrimSpace(gjson.GetBytes(payload, "response.error.code").String()); code != "" {
+		return code
+	}
+	return strings.TrimSpace(gjson.GetBytes(payload, "code").String())
+}
+
+func extractOpenAIResponsesErrorMessage(payload []byte) string {
+	if message := strings.TrimSpace(gjson.GetBytes(payload, "response.error.message").String()); message != "" {
+		if strings.HasPrefix(message, "{") {
+			if inner := strings.TrimSpace(gjson.Get(message, "error.message").String()); inner != "" {
+				return inner
+			}
+		}
+		return message
+	}
+	return extractUpstreamErrorMessage(payload)
+}
+
+func isOpenAIEncryptedContentRejectionPayload(payload []byte) bool {
+	if extractOpenAIResponsesErrorCode(payload) == "invalid_encrypted_content" {
 		return true
 	}
-	message := strings.ToLower(extractUpstreamErrorMessage(responseBody))
+	message := strings.ToLower(extractOpenAIResponsesErrorMessage(payload))
+	return strings.Contains(message, "encrypted content") &&
+		(strings.Contains(message, "could not be verified") || strings.Contains(message, "could not be decrypted"))
+}
+
+func isOpenAIResponsesStateRecoveryPayload(payload []byte) bool {
+	if isOpenAIEncryptedContentRejectionPayload(payload) {
+		return true
+	}
+	message := strings.ToLower(extractOpenAIResponsesErrorMessage(payload))
 	// 中转商可能打码或替换厂商名，要求匹配完整跨资源诊断与处理文案，同时保留 Azure 既有表述。
 	_, resourceDetail, hasResourceMismatch := strings.Cut(message, "the requested item was created under a different ")
-	crossResourceError := hasResourceMismatch && strings.Contains(resourceDetail,
-		" openai resource. use the same resource that created the item to access it.")
 	return strings.Contains(message, "the requested item was created under a different azure openai resource") ||
-		crossResourceError ||
-		(strings.Contains(message, "encrypted content") && strings.Contains(message, "could not be verified"))
+		(hasResourceMismatch && strings.Contains(resourceDetail, " openai resource. use the same resource that created the item to access it."))
+}
+
+const openAIResponsesStreamRecoveryAllowanceKey = "openai_responses_stream_recovery_allowance"
+
+type openAIResponsesStreamRecoveryAllowance struct {
+	originalBody              []byte
+	sentBody                  []byte
+	allowMissingReasoningPair bool
+	allowStateRetry           bool
+}
+
+func setOpenAIResponsesStreamRecoveryAllowance(c *gin.Context, allowance openAIResponsesStreamRecoveryAllowance) {
+	c.Set(openAIResponsesStreamRecoveryAllowanceKey, allowance)
+}
+
+func clearOpenAIResponsesStreamRecoveryAllowance(c *gin.Context) {
+	c.Set(openAIResponsesStreamRecoveryAllowanceKey, nil)
+}
+
+type openAIResponsesStreamStateRecoverySignal struct {
+	message              string
+	retryBody            []byte
+	changed              bool
+	encryptedContent     bool
+	missingReasoningPair bool
+}
+
+func (e *openAIResponsesStreamStateRecoverySignal) Error() string {
+	if e.message == "" {
+		return "upstream Responses state rejected"
+	}
+	return e.message
+}
+
+func asOpenAIResponsesStreamStateRecoverySignal(err error) (*openAIResponsesStreamStateRecoverySignal, bool) {
+	var signal *openAIResponsesStreamStateRecoverySignal
+	ok := errors.As(err, &signal)
+	return signal, ok && signal != nil
+}
+
+func newOpenAIResponsesStreamStateRecoverySignal(c *gin.Context, account *Account, payload []byte, message string) error {
+	if c == nil || account == nil || !account.IsOpenAIApiKey() || isOpenAIResponsesCompactPath(c) {
+		return nil
+	}
+	value, _ := c.Get(openAIResponsesStreamRecoveryAllowanceKey)
+	allowance, ok := value.(openAIResponsesStreamRecoveryAllowance)
+	if !ok {
+		return nil
+	}
+	if allowance.allowMissingReasoningPair {
+		body, changed, err := prepareOpenAIMissingReasoningPairRetry(c, account, http.StatusBadRequest, payload, allowance.originalBody, allowance.sentBody)
+		if err != nil {
+			return err
+		}
+		if changed {
+			return &openAIResponsesStreamStateRecoverySignal{
+				message: sanitizeUpstreamErrorMessage(strings.TrimSpace(message)), retryBody: body, changed: true, missingReasoningPair: true,
+			}
+		}
+	}
+	if !allowance.allowStateRetry || !isOpenAIResponsesStateRecoveryPayload(payload) {
+		return nil
+	}
+	body, changed, err := stripOpenAIResponsesInlineState(allowance.sentBody)
+	if err != nil {
+		return err
+	}
+	return &openAIResponsesStreamStateRecoverySignal{
+		message:          sanitizeUpstreamErrorMessage(strings.TrimSpace(message)),
+		retryBody:        body,
+		changed:          changed,
+		encryptedContent: isOpenAIEncryptedContentRejectionPayload(payload),
+	}
 }
 
 var openAIMissingReasoningPair = regexp.MustCompile(`\bItem '(msg_[A-Za-z0-9_-]+)' of type 'message' was provided without its required 'reasoning' item: 'rs_[A-Za-z0-9_-]+'(?:\.|$)`)
@@ -374,7 +476,7 @@ func prepareOpenAIMissingReasoningPairRetry(c *gin.Context, account *Account, st
 	if !canRetryOpenAIResponsesReasoningPair(c, account, status) {
 		return sentBody, false, nil
 	}
-	match := openAIMissingReasoningPair.FindStringSubmatch(extractUpstreamErrorMessage(responseBody))
+	match := openAIMissingReasoningPair.FindStringSubmatch(extractOpenAIResponsesErrorMessage(responseBody))
 	if match == nil {
 		return sentBody, false, nil
 	}

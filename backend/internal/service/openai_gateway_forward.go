@@ -1058,6 +1058,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// 仅在检测到显式 API-key 跨资源/密文状态失效时做有界重试，保留 OAuth/compact 的既有 1 次预算。
 	httpStateRetryAttempts := 0
 	missingReasoningPairRetried := false
+	defer clearOpenAIResponsesStreamRecoveryAllowance(c)
+	markExplicitSessionRejectedCiphertexts := func(sentBody []byte) {
+		if explicitOpenAIRequestSessionID(c, lineageEntryBody) == "" {
+			return
+		}
+		if invalidDigests := collectOpenAIEncryptedContentDigestsRaw(sentBody); len(invalidDigests) > 0 {
+			if lineageSessionHash == "" {
+				lineageSessionHash = s.GenerateSessionHash(c, lineageEntryBody)
+			}
+			s.markOpenAIWSInvalidEncryptedContentLineage(lineageGroupID, lineageSessionHash, invalidDigests)
+		}
+	}
 	compactModelFallbackRetried := false
 	agentTaskRecoveryTried := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
@@ -1169,6 +1181,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			if httpStateRetryAttempts < stateRetryLimit && resp.StatusCode == http.StatusBadRequest &&
 				(invalidEncryptedContentError || apiKeyStateRecovery) {
+				sentBody := body
 				changed := false
 				if invalidEncryptedContentError {
 					// 沿用既有精确错误码的脱敏、summary 保留与 lineage 契约。
@@ -1198,6 +1211,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				if changed || apiKeyStateRecovery {
 					if err := ctx.Err(); err != nil {
 						return nil, err
+					}
+					if !invalidEncryptedContentError && changed && isOpenAIEncryptedContentRejectionPayload(respBody) {
+						markExplicitSessionRejectedCiphertexts(sentBody)
 					}
 					httpStateRetryAttempts++
 					requestView = newOpenAIRequestView(body)
@@ -1269,7 +1285,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 		}
-		defer func() { _ = resp.Body.Close() }()
+		responseBodyClosed := false
+		defer func() {
+			if !responseBodyClosed {
+				_ = resp.Body.Close()
+			}
+		}()
 
 		if mapping, ok := openAIResponsesClientToolMapping(c); ok && isEventStreamResponse(resp.Header) {
 			maxLineSize := defaultMaxLineSize
@@ -1290,9 +1311,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageCount := 0
 		searchCount := 0
 		var imageOutputSizes []string
+		setOpenAIResponsesStreamRecoveryAllowance(c, openAIResponsesStreamRecoveryAllowance{
+			originalBody:              canonicalImageIntentBody,
+			sentBody:                  body,
+			allowMissingReasoningPair: !missingReasoningPairRetried,
+			allowStateRetry:           httpStateRetryAttempts < maxOpenAIResponsesStateRetries,
+		})
+		var handleErr error
 		if reqStream {
-			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
-			if err != nil {
+			if streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue); err != nil {
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
@@ -1329,17 +1356,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					}
 					return s.handleErrorResponse(ctx, compactResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 				}
-				return nil, err
+				handleErr = err
+			} else {
+				usage = streamResult.usage
+				firstTokenMs = streamResult.firstTokenMs
+				responseID = strings.TrimSpace(streamResult.responseID)
+				imageCount = streamResult.imageCount
+				imageOutputSizes = streamResult.imageOutputSizes
+				searchCount = streamResult.searchCount
 			}
-			usage = streamResult.usage
-			firstTokenMs = streamResult.firstTokenMs
-			responseID = strings.TrimSpace(streamResult.responseID)
-			imageCount = streamResult.imageCount
-			imageOutputSizes = streamResult.imageOutputSizes
-			searchCount = streamResult.searchCount
 		} else {
-			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
-			if err != nil {
+			if nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel); err != nil {
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
@@ -1353,13 +1380,41 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						continue
 					}
 				}
-				return nil, err
+				handleErr = err
+			} else {
+				usage = nonStreamResult.usage
+				responseID = strings.TrimSpace(nonStreamResult.responseID)
+				imageCount = nonStreamResult.imageCount
+				imageOutputSizes = nonStreamResult.imageOutputSizes
+				searchCount = nonStreamResult.searchCount
 			}
-			usage = nonStreamResult.usage
-			responseID = strings.TrimSpace(nonStreamResult.responseID)
-			imageCount = nonStreamResult.imageCount
-			imageOutputSizes = nonStreamResult.imageOutputSizes
-			searchCount = nonStreamResult.searchCount
+		}
+		if handleErr != nil {
+			if sig, ok := asOpenAIResponsesStreamStateRecoverySignal(handleErr); ok {
+				_ = resp.Body.Close()
+				responseBodyClosed = true
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				clearUnwrittenOpenAIResponsesSSEHeaders(c)
+				if sig.encryptedContent && sig.changed {
+					markExplicitSessionRejectedCiphertexts(body)
+				}
+				body = sig.retryBody
+				requestView = newOpenAIRequestView(body)
+				reqBody = nil
+				rejectedFieldRetryState.remember(body)
+				if sig.missingReasoningPair {
+					missingReasoningPairRetried = true
+					logger.LegacyPrintf("service.openai_gateway", "[OpenAI] HTTP 200 Responses missing reasoning pair retry account_id=%d", account.ID)
+				} else {
+					httpStateRetryAttempts++
+					logger.LegacyPrintf("service.openai_gateway", "[OpenAI] HTTP 200 Responses state retry account_id=%d attempt=%d/%d rewritten=%v", account.ID, httpStateRetryAttempts, maxOpenAIResponsesStateRetries, sig.changed)
+				}
+				beginUpstreamResponseModelObservation(c)
+				continue
+			}
+			return nil, handleErr
 		}
 		s.bindHTTPResponseAccount(ctx, c, account, responseID)
 

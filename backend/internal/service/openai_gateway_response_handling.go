@@ -48,6 +48,16 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	return s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, mappedModel, "")
 }
 
+func clearUnwrittenOpenAIResponsesSSEHeaders(c *gin.Context) {
+	if c.Writer.Written() {
+		return
+	}
+	header := c.Writer.Header()
+	for _, key := range []string{"Content-Type", "Cache-Control", "Connection", "X-Accel-Buffering"} {
+		header.Del(key)
+	}
+}
+
 func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel, reasoningEffort string) (*openaiStreamingResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -597,6 +607,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					if compactErr := newOpenAICompactFallbackSignal(c, dataBytes, failedMessage); compactErr != nil {
 						sawFailedEvent = true
 						streamEarlyErr = compactErr
+						return
+					}
+					if recoveryErr := newOpenAIResponsesStreamStateRecoverySignal(c, account, dataBytes, failedMessage); recoveryErr != nil {
+						sawFailedEvent = true
+						streamEarlyErr = recoveryErr
 						return
 					}
 				}
@@ -1752,6 +1767,12 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		}
 	}
 
+	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "status").String()), "failed") {
+		if recoveryErr := newOpenAIResponsesStreamStateRecoverySignal(c, account, body, extractOpenAIResponsesErrorMessage(body)); recoveryErr != nil {
+			return nil, recoveryErr
+		}
+	}
+
 	usageValue, usageOK := extractOpenAIUsageFromJSONBytes(body)
 	if !usageOK {
 		if bodyLooksLikeSSE {
@@ -1838,6 +1859,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		}
 		if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
 			return nil, compactErr
+		}
+		if recoveryErr := newOpenAIResponsesStreamStateRecoverySignal(c, account, terminalPayload, msg); recoveryErr != nil {
+			return nil, recoveryErr
 		}
 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, false, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
 			return nil, failoverErr

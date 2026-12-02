@@ -354,6 +354,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	compactModelFallbackRetried := false
 	httpStateRetryAttempts := 0
 	missingReasoningPairRetried := false
+	defer clearOpenAIResponsesStreamRecoveryAllowance(c)
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	var resp *http.Response
 	var usage *OpenAIUsage
@@ -478,59 +479,68 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			s.noteOpenAICodexTurnStateProvenance(c, account)
 		}
 
+		setOpenAIResponsesStreamRecoveryAllowance(c, openAIResponsesStreamRecoveryAllowance{
+			originalBody:              canonicalImageIntentBody,
+			sentBody:                  body,
+			allowMissingReasoningPair: !missingReasoningPairRetried,
+			allowStateRetry:           httpStateRetryAttempts < maxOpenAIResponsesStateRetries,
+		})
+		var handleErr error
 		if reqStream {
-			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
-			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
-					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
-				); retry {
-					body = retryBody
-					upstreamPassthroughModel = fallbackModel
-					compactModelFallbackRetried = true
-					continue
-				}
-				if signal, ok := asOpenAICompactFallbackSignal(handleErr); ok {
-					_ = resp.Body.Close()
-					compactResp, compactBody := openAICompactFallbackErrorResponse(resp, signal)
-					if shouldFailoverOpenAIPassthroughResponse(account, compactResp.StatusCode, compactBody) {
-						return nil, s.handleFailoverErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
-					}
-					return nil, s.handleErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
-				}
-				_ = resp.Body.Close()
-				return nil, handleErr
+			if result, err := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel); err != nil {
+				handleErr = err
+			} else {
+				usage = result.usage
+				firstTokenMs = result.firstTokenMs
+				responseID = strings.TrimSpace(result.responseID)
+				imageCount = result.imageCount
+				imageOutputSizes = result.imageOutputSizes
 			}
-			usage = result.usage
-			firstTokenMs = result.firstTokenMs
-			responseID = strings.TrimSpace(result.responseID)
-			imageCount = result.imageCount
-			imageOutputSizes = result.imageOutputSizes
 		} else {
-			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
-			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
-					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
-				); retry {
-					body = retryBody
-					upstreamPassthroughModel = fallbackModel
-					compactModelFallbackRetried = true
-					continue
-				}
-				if signal, ok := asOpenAICompactFallbackSignal(handleErr); ok {
-					_ = resp.Body.Close()
-					compactResp, compactBody := openAICompactFallbackErrorResponse(resp, signal)
-					if shouldFailoverOpenAIPassthroughResponse(account, compactResp.StatusCode, compactBody) {
-						return nil, s.handleFailoverErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
-					}
-					return nil, s.handleErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
-				}
-				_ = resp.Body.Close()
-				return nil, handleErr
+			if result, err := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel); err != nil {
+				handleErr = err
+			} else {
+				usage = result.usage
+				responseID = strings.TrimSpace(result.responseID)
+				imageCount = result.imageCount
+				imageOutputSizes = result.imageOutputSizes
 			}
-			usage = result.usage
-			responseID = strings.TrimSpace(result.responseID)
-			imageCount = result.imageCount
-			imageOutputSizes = result.imageOutputSizes
+		}
+		if handleErr != nil {
+			if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
+			); retry {
+				body = retryBody
+				upstreamPassthroughModel = fallbackModel
+				compactModelFallbackRetried = true
+				continue
+			}
+			_ = resp.Body.Close()
+			if signal, ok := asOpenAICompactFallbackSignal(handleErr); ok {
+				compactResp, compactBody := openAICompactFallbackErrorResponse(resp, signal)
+				if shouldFailoverOpenAIPassthroughResponse(account, compactResp.StatusCode, compactBody) {
+					return nil, s.handleFailoverErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
+				}
+				return nil, s.handleErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
+			}
+			if sig, ok := asOpenAIResponsesStreamStateRecoverySignal(handleErr); ok {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				clearUnwrittenOpenAIResponsesSSEHeaders(c)
+				body = sig.retryBody
+				rejectedFieldRetryState.remember(body)
+				if sig.missingReasoningPair {
+					missingReasoningPairRetried = true
+					logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] HTTP 200 Responses missing reasoning pair retry account_id=%d", account.ID)
+				} else {
+					httpStateRetryAttempts++
+					logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] HTTP 200 Responses state retry account_id=%d attempt=%d/%d rewritten=%v", account.ID, httpStateRetryAttempts, maxOpenAIResponsesStateRetries, sig.changed)
+				}
+				beginUpstreamResponseModelObservation(c)
+				continue
+			}
+			return nil, handleErr
 		}
 		break
 	}
@@ -2395,6 +2405,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					if compactErr := newOpenAICompactFallbackSignal(c, dataBytes, failedMessage); compactErr != nil {
 						return resultWithUsage(), compactErr
 					}
+					if recoveryErr := newOpenAIResponsesStreamStateRecoverySignal(c, account, dataBytes, failedMessage); recoveryErr != nil {
+						return resultWithUsage(), recoveryErr
+					}
 				}
 				if outputStarted && !cyberHit {
 					if codexFailureTerminal && eventType == "error" {
@@ -2626,6 +2639,11 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	if isEventStreamResponse(resp.Header) || (account != nil && account.Type == AccountTypeOAuth && bodyHasSSEFraming(body)) {
 		return s.handlePassthroughSSEToJSON(resp, c, account, body, originalModel, mappedModel)
 	}
+	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "status").String()), "failed") {
+		if recoveryErr := newOpenAIResponsesStreamStateRecoverySignal(c, account, body, extractOpenAIResponsesErrorMessage(body)); recoveryErr != nil {
+			return nil, recoveryErr
+		}
+	}
 
 	usage := &OpenAIUsage{}
 	usageParsed := false
@@ -2686,6 +2704,9 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		}
 		if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
 			return nil, compactErr
+		}
+		if recoveryErr := newOpenAIResponsesStreamStateRecoverySignal(c, account, terminalPayload, msg); recoveryErr != nil {
+			return nil, recoveryErr
 		}
 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, true, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
 			return nil, failoverErr
