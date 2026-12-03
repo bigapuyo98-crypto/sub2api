@@ -205,8 +205,13 @@ describe('isHeaderOverrideCapable', () => {
     expect(isHeaderOverrideCapable('grok', 'bedrock')).toBe(false)
   })
 
+  it('gemini only supports apikey accounts', () => {
+    expect(isHeaderOverrideCapable('gemini', 'apikey')).toBe(true)
+    expect(isHeaderOverrideCapable('gemini', 'oauth')).toBe(false)
+    expect(isHeaderOverrideCapable('gemini', 'service_account')).toBe(false)
+  })
+
   it('other platforms are not supported', () => {
-    expect(isHeaderOverrideCapable('gemini', 'apikey')).toBe(false)
     expect(isHeaderOverrideCapable('antigravity', 'apikey')).toBe(false)
     expect(isHeaderOverrideCapable('', 'apikey')).toBe(false)
   })
