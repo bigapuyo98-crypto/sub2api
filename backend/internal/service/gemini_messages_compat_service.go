@@ -720,8 +720,12 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	var checkedPolicy *ErrorPolicyResult
 	signatureRetryStage := 0
 	maxAttempts := s.geminiMaxAttemptsPerAccount()
+	modelRetry := geminiResponseModelRetry{cfg: s.cfg, account: account, model: mappedModel, maxAttempts: maxAttempts}
 	// 签名降级重发不占用同号重试次数：每进入一个降级阶段，循环上限随之顺延一次。
 	for attempt := 1; attempt <= maxAttempts+signatureRetryStage; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		checkedPolicy = nil
 		upstreamReq, idHeader, err := buildReq(ctx)
 		if err != nil {
@@ -739,8 +743,12 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 		requestIDHeader = idHeader
 
-		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = modelRetry.do(s.httpUpstream, upstreamReq, proxyURL)
 		if err != nil {
+			if errors.Is(err, errGeminiResponseModelIdentityTimeout) {
+				setOpsUpstreamError(c, http.StatusBadGateway, err.Error(), "")
+				return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", err.Error())
+			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
 
@@ -802,7 +810,12 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 					logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: detected signature-related 400, retrying with downgraded Claude blocks (%s)", account.ID, stageName)
 					// 降级只改写历史块，思考参数沿用客户端原始请求。
 					geminiReq = applyGeminiCompatThinkingConfig(retryGeminiReq, originalClaudeBody, mappedModel, includeThoughts)
-					sleepGeminiBackoff(1)
+					if err := modelRetry.backoff(ctx, 1); err != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", err.Error())
+					}
 					continue
 				}
 			}
@@ -870,7 +883,12 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				})
 
 				logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: upstream status %d, retry %d/%d", account.ID, resp.StatusCode, retryAttempt, maxAttempts)
-				sleepGeminiBackoff(retryAttempt)
+				if err := modelRetry.backoff(ctx, retryAttempt); err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", err.Error())
+				}
 				continue
 			}
 			// Final attempt: surface the upstream error body (mapped below) instead of a generic retry error.
@@ -882,6 +900,16 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			break
 		}
 
+		retry, checkErr := modelRetry.check(ctx, c, upstreamReq, resp, useUpstreamStream, attempt-signatureRetryStage)
+		if checkErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", checkErr.Error())
+		}
+		if retry {
+			continue
+		}
 		break
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -1279,7 +1307,11 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	// checkedPolicy 是循环内对当前 resp 的错误策略检查结果，未检查时为 nil。
 	var checkedPolicy *ErrorPolicyResult
 	maxAttempts := s.geminiMaxAttemptsPerAccount()
+	modelRetry := geminiResponseModelRetry{cfg: s.cfg, account: account, model: mappedModel, maxAttempts: maxAttempts}
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		checkedPolicy = nil
 		upstreamReq, idHeader, err := buildReq(ctx)
 		if err != nil {
@@ -1297,8 +1329,12 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		}
 		requestIDHeader = idHeader
 
-		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = modelRetry.do(s.httpUpstream, upstreamReq, proxyURL)
 		if err != nil {
+			if errors.Is(err, errGeminiResponseModelIdentityTimeout) {
+				setOpsUpstreamError(c, http.StatusBadGateway, err.Error(), "")
+				return nil, s.writeGoogleError(c, http.StatusBadGateway, err.Error())
+			}
 			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
 			// countTokens 不因上游链路故障而失败：本地估算兜底，不换号。
 			var failoverErr *UpstreamFailoverError
@@ -1379,7 +1415,12 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 				})
 
 				logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: upstream status %d, retry %d/%d", account.ID, resp.StatusCode, attempt, maxAttempts)
-				sleepGeminiBackoff(attempt)
+				if err := modelRetry.backoff(ctx, attempt); err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, s.writeGoogleError(c, http.StatusBadGateway, err.Error())
+				}
 				continue
 			}
 			if action == "countTokens" {
@@ -1404,6 +1445,16 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			break
 		}
 
+		retry, checkErr := modelRetry.check(ctx, c, upstreamReq, resp, useUpstreamStream, attempt)
+		if checkErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, s.writeGoogleError(c, http.StatusBadGateway, checkErr.Error())
+		}
+		if retry {
+			continue
+		}
 		break
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -1874,20 +1925,20 @@ func (s *GeminiMessagesCompatService) recordGeminiNativeUpstreamError(c *gin.Con
 	return upstreamMsg
 }
 
-func sleepGeminiBackoff(attempt int) {
+func geminiBackoffDelay(attempt int) time.Duration {
 	delay := geminiRetryBaseDelay * time.Duration(1<<uint(attempt-1))
 	if delay > geminiRetryMaxDelay {
 		delay = geminiRetryMaxDelay
 	}
 
-	// +/- 20% jitter
+	// 保持原有正负 20% 的随机退避。
 	r := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
 	jitter := time.Duration(float64(delay) * 0.2 * (r.Float64()*2 - 1))
 	sleepFor := delay + jitter
 	if sleepFor < 0 {
 		sleepFor = 0
 	}
-	time.Sleep(sleepFor)
+	return sleepFor
 }
 
 var (
@@ -2229,6 +2280,13 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	for {
 		line, err := reader.ReadLineString()
 		if err != nil && !errors.Is(err, io.EOF) {
+			var mismatch *geminiResponseModelMismatchError
+			if errors.As(err, &mismatch) {
+				recordGeminiResponseModelStreamError(c, err)
+				writeSSE(c.Writer, "error", gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": err.Error()}})
+				flusher.Flush()
+				return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
+			}
 			if geminiStreamAbortedWithBillableOutput(c, err, &usage) {
 				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during messages stream, billing collected usage: %v", err)
 				return &geminiStreamResult{
@@ -2984,6 +3042,11 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 			break
 		}
 		if err != nil {
+			var mismatch *geminiResponseModelMismatchError
+			if errors.As(err, &mismatch) {
+				writeGeminiResponseModelStreamError(c, err)
+				return &geminiNativeStreamResult{usage: usage, firstTokenMs: firstTokenMs}, nil
+			}
 			if !geminiStreamAbortedWithBillableOutput(c, err, usage) {
 				return nil, err
 			}

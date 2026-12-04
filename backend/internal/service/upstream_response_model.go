@@ -160,15 +160,13 @@ func normalizeObservedAnthropicSpeed(raw string) string {
 }
 
 func (o *upstreamResponseModelObserver) ObserveGemini(payload []byte) {
-	model := firstValidTrimmedGJSONString(
-		payload,
-		"modelVersion",
-		"response.modelVersion",
-		"response.response.modelVersion",
-	)
 	// Gemini streaming has no universal terminal event carrying modelVersion;
 	// treating each declaration as terminal retains the latest chunk.
-	o.Observe(model, true)
+	o.Observe(geminiResponseModel(payload), true)
+}
+
+func geminiResponseModel(payload []byte) string {
+	return firstValidTrimmedGJSONString(payload, "modelVersion", "response.modelVersion", "response.response.modelVersion")
 }
 
 func (o *upstreamResponseModelObserver) Model() string {
@@ -284,6 +282,9 @@ func upstreamModelMismatch(sentModel, responseModel string) *bool {
 func upstreamModelsMatchForAudit(sentModel, responseModel string) bool {
 	if strings.EqualFold(sentModel, responseModel) {
 		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(sentModel)), "gemini-") {
+		return geminiResponseModelsMatch(sentModel, responseModel)
 	}
 
 	// xAI reports the runtime build ID for these supported public aliases.
