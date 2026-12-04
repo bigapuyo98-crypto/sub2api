@@ -446,6 +446,13 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
 	if lastErr != nil && lastErr.StatusCode > 0 {
 		statusCode = lastErr.StatusCode
 	}
+	if lastErr != nil && lastErr.Reason == service.GeminiUnsupportedClientReason {
+		message := service.ExtractUpstreamErrorMessage(lastErr.ResponseBody)
+		service.SetOpsUpstreamError(c, statusCode, message, "")
+		copyGeminiFailoverRequestID(c, lastErr.ResponseHeaders)
+		h.chatCompletionsErrorResponse(c, statusCode, "upstream_error", message)
+		return
+	}
 	if lastErr != nil && service.IsOpenAISilentRefusalErrorBody(lastErr.ResponseBody) {
 		service.SetOpsUpstreamError(c, statusCode, service.OpenAISilentRefusalClientMessage(), "")
 		h.chatCompletionsErrorResponse(c, http.StatusBadGateway, "upstream_error", service.OpenAISilentRefusalClientMessage())

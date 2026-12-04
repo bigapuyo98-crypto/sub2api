@@ -1978,6 +1978,11 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 	// 记录原始上游状态码，以便 ops 错误日志捕获真实的上游错误
 	upstreamMsg := service.ExtractUpstreamErrorMessage(responseBody)
 	service.SetOpsUpstreamError(c, statusCode, upstreamMsg, "")
+	if failoverErr.Reason == service.GeminiUnsupportedClientReason {
+		copyGeminiFailoverRequestID(c, failoverErr.ResponseHeaders)
+		h.handleStreamingAwareError(c, statusCode, "upstream_error", upstreamMsg, streamStarted)
+		return
+	}
 
 	// 使用默认的错误映射
 	status, errType, errMsg := h.mapUpstreamError(statusCode)

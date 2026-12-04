@@ -156,6 +156,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
+		resp, err = s.checkGeminiUnsupportedClient(ctx, c, account, upstreamReq, resp, attempt)
+		if err != nil {
+			return nil, err
+		}
 
 		checked, rebuilt := s.checkErrorPolicyInLoop(ctx, account, resp, mappedModel)
 		resp = rebuilt

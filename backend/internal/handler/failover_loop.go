@@ -131,12 +131,9 @@ type FailoverState struct {
 	ForceCacheBilling     bool
 	hasBoundSession       bool
 
-	// profitVetoedAccountIDs 记录被分组利润门终检否决的账号，是 FailedAccountIDs
-	// 的子集。之所以单独维护：HandleSelectionExhausted 的 503 退避分支会清空
-	// FailedAccountIDs，而利润否决在同一请求内的判定不会改变（下游倍率 D 已在
-	// 请求开始冻结），被清空的账号会被立即重选并再次否决，形成没有任何上游请求、
-	// SwitchCount 也不前进的活锁。清空后必须把它们放回排除集。
-	profitVetoedAccountIDs map[int64]struct{}
+	// retainedAccountIDs 是整次请求内保持排除的账号。利润门否决和明确客户端拒绝
+	// 都不会因 503 退避恢复；清空暂态失败时必须保留它们，避免重选或空转。
+	retainedAccountIDs map[int64]struct{}
 	// profitVetoCount 本次请求累计的利润否决次数，用于 maxProfitVetoAttempts 上限。
 	profitVetoCount int
 }
@@ -144,26 +141,26 @@ type FailoverState struct {
 // NewFailoverState 创建 failover 状态
 func NewFailoverState(maxSwitches int, hasBoundSession bool) *FailoverState {
 	return &FailoverState{
-		MaxSwitches:            maxSwitches,
-		FailedAccountIDs:       make(map[int64]struct{}),
-		SameAccountRetryCount:  make(map[int64]int),
-		hasBoundSession:        hasBoundSession,
-		profitVetoedAccountIDs: make(map[int64]struct{}),
+		MaxSwitches:           maxSwitches,
+		FailedAccountIDs:      make(map[int64]struct{}),
+		SameAccountRetryCount: make(map[int64]int),
+		hasBoundSession:       hasBoundSession,
+		retainedAccountIDs:    make(map[int64]struct{}),
 	}
 }
 
 // RecordProfitVeto 记录一次分组利润门终检否决：把账号加入排除列表（同时登记到
-// 利润否决集，使其不被 503 退避分支清掉）并递增否决计数。
+// 持续排除集，使其不被 503 退避分支清掉）并递增否决计数。
 //
 // 返回 FailoverContinue 表示调用方可以继续重选下一个账号；返回 FailoverExhausted
 // 表示本次请求的利润否决次数已达上限，调用方应按「无可用账号」终止，
 // 不得继续 continue。
 func (s *FailoverState) RecordProfitVeto(accountID int64) FailoverAction {
 	s.FailedAccountIDs[accountID] = struct{}{}
-	if s.profitVetoedAccountIDs == nil {
-		s.profitVetoedAccountIDs = make(map[int64]struct{})
+	if s.retainedAccountIDs == nil {
+		s.retainedAccountIDs = make(map[int64]struct{})
 	}
-	s.profitVetoedAccountIDs[accountID] = struct{}{}
+	s.retainedAccountIDs[accountID] = struct{}{}
 	s.profitVetoCount++
 	if s.profitVetoCount >= maxProfitVetoAttempts {
 		return FailoverExhausted
@@ -174,14 +171,14 @@ func (s *FailoverState) RecordProfitVeto(accountID int64) FailoverAction {
 // ProfitVetoCount 返回本次请求累计的利润否决次数（供日志使用）。
 func (s *FailoverState) ProfitVetoCount() int { return s.profitVetoCount }
 
-// allExclusionsAreProfitVetoed 判断排除列表是否已全部由利润门否决贡献。
+// allExclusionsSurviveBackoff 判断排除列表是否都必须保留到本请求结束。
 // 此时清空 FailedAccountIDs 会被原样恢复，退避重试不会带来任何新候选。
-func (s *FailoverState) allExclusionsAreProfitVetoed() bool {
-	if len(s.profitVetoedAccountIDs) == 0 || len(s.FailedAccountIDs) == 0 {
+func (s *FailoverState) allExclusionsSurviveBackoff() bool {
+	if len(s.retainedAccountIDs) == 0 || len(s.FailedAccountIDs) == 0 {
 		return false
 	}
 	for id := range s.FailedAccountIDs {
-		if _, ok := s.profitVetoedAccountIDs[id]; !ok {
+		if _, ok := s.retainedAccountIDs[id]; !ok {
 			return false
 		}
 	}
@@ -240,6 +237,9 @@ func (s *FailoverState) HandleFailoverError(
 
 	// 加入失败列表
 	s.FailedAccountIDs[accountID] = struct{}{}
+	if failoverErr.Reason == service.GeminiUnsupportedClientReason {
+		s.retainedAccountIDs[accountID] = struct{}{}
+	}
 
 	// 检查是否耗尽
 	if s.SwitchCount >= s.MaxSwitches {
@@ -268,7 +268,7 @@ func (s *FailoverState) HandleFailoverError(
 
 // HandleSelectionExhausted 处理选号失败（所有候选账号都在排除列表中）时的退避重试决策。
 // 针对 Antigravity 单账号分组的 503 (MODEL_CAPACITY_EXHAUSTED) 场景：
-// 清除排除列表、等待退避后重新选号。
+// 退避后解除暂态失败的排除项，整次请求内必须排除的账号继续保留。
 //
 // 返回 FailoverContinue 时，调用方应设置 SingleAccountRetry context 并 continue。
 // 返回 FailoverExhausted 时，调用方应返回错误响应。
@@ -284,11 +284,10 @@ func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAc
 		s.LastFailoverErr.StatusCode == http.StatusServiceUnavailable &&
 		s.SwitchCount <= s.MaxSwitches {
 
-		// 排除列表全由利润门否决贡献时，清空后会被原样恢复：退避重试拿不到
-		// 任何新候选，而利润否决不推进 SwitchCount，退避条件将永远成立。
-		// 这里直接判定耗尽，避免每 2s 空转一轮的活锁。
-		if s.allExclusionsAreProfitVetoed() {
-			logger.FromContext(ctx).Warn("gateway.failover_selection_exhausted_by_profit_veto",
+		// 所有排除项都必须保留时，退避无法带来新候选；利润否决不推进
+		// SwitchCount，继续退避还会形成活锁。
+		if s.allExclusionsSurviveBackoff() {
+			logger.FromContext(ctx).Warn("gateway.failover_selection_exhausted_by_request_exclusions",
 				zap.Int("profit_veto_count", s.profitVetoCount),
 				zap.Int("excluded_accounts", len(s.FailedAccountIDs)),
 			)
@@ -308,9 +307,8 @@ func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAc
 			zap.Int("max_switches", s.MaxSwitches),
 		)
 		s.FailedAccountIDs = make(map[int64]struct{})
-		// 利润门否决的账号不参与退避重试的解除：判定依据（冻结的下游倍率）在
-		// 同一请求内不变，放它们回池只会被再次否决。
-		for id := range s.profitVetoedAccountIDs {
+		// 利润门否决和明确客户端拒绝在本请求内不变，503 只能恢复暂态失败账号。
+		for id := range s.retainedAccountIDs {
 			s.FailedAccountIDs[id] = struct{}{}
 		}
 		return FailoverContinue

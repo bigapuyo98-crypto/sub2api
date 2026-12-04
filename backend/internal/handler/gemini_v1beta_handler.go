@@ -915,10 +915,25 @@ func (h *GatewayHandler) handleGeminiFailoverExhausted(c *gin.Context, failoverE
 	// 记录原始上游状态码，以便 ops 错误日志捕获真实的上游错误
 	upstreamMsg := service.ExtractUpstreamErrorMessage(responseBody)
 	service.SetOpsUpstreamError(c, statusCode, upstreamMsg, "")
+	if failoverErr.Reason == service.GeminiUnsupportedClientReason {
+		copyGeminiFailoverRequestID(c, failoverErr.ResponseHeaders)
+		c.Data(statusCode, "application/json", responseBody)
+		return
+	}
 
 	// 使用默认的错误映射
 	status, message := mapGeminiUpstreamError(statusCode)
 	googleError(c, status, message)
+}
+
+func copyGeminiFailoverRequestID(c *gin.Context, headers http.Header) {
+	requestID := headers.Get("x-request-id")
+	if requestID == "" {
+		requestID = headers.Get("x-goog-request-id")
+	}
+	if requestID != "" {
+		c.Header("x-request-id", requestID)
+	}
 }
 
 func mapGeminiUpstreamError(statusCode int) (int, string) {
