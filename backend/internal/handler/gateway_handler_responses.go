@@ -665,6 +665,11 @@ func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code
 
 // handleResponsesFailoverExhausted writes a failover-exhausted error in Responses format.
 func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+	if lastErr != nil && lastErr.Reason == service.GeminiUnsupportedClientReason {
+		applyRateLimitRetryAfter(c, lastErr, h.cfg)
+		writeGeminiResponsesUnsupportedClient(c, lastErr, streamStarted)
+		return
+	}
 	if lastErr != nil {
 		applyRateLimitRetryAfter(c, lastErr, h.cfg)
 	}
@@ -673,16 +678,7 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 		statusCode = lastErr.StatusCode
 	}
 	status, code, message := statusCode, "server_error", "All available accounts exhausted"
-	if lastErr != nil && lastErr.Reason == service.GeminiUnsupportedClientReason {
-		code = "upstream_error"
-		message = service.ExtractUpstreamErrorMessage(lastErr.ResponseBody)
-		service.SetOpsUpstreamError(c, status, message, "")
-		if !streamStarted {
-			copyGeminiFailoverRequestID(c, lastErr.ResponseHeaders)
-			c.JSON(status, gin.H{"error": gin.H{"type": code, "code": code, "message": message}})
-			return
-		}
-	} else if lastErr != nil && lastErr.IsCredentialFailure() {
+	if lastErr != nil && lastErr.IsCredentialFailure() {
 		status, message = credentialFailoverClientResponse(lastErr)
 	} else if lastErr != nil && lastErr.IsOpenAICapacityShed() && strings.TrimSpace(lastErr.ClientMessage) != "" {
 		status = lastErr.ClientStatusCode
@@ -701,11 +697,27 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 		// In that case a terminal frame is still required; once any semantic or
 		// official terminal bytes exist, preserve them without appending a second
 		// generic response.failed.
-		service.MarkOpsStreamError(c, code, message, status)
-		if c != nil && c.Writer != nil && (c.Writer.Size() <= 0 || gatewayStreamHasOnlyHeartbeats(c)) {
-			writeResponsesFailedSSE(c, code, "", message)
-		}
+		writeResponsesFailoverStreamError(c, status, code, message)
 		return
 	}
 	h.responsesErrorResponse(c, status, code, message)
+}
+
+func writeGeminiResponsesUnsupportedClient(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+	const code = "upstream_error"
+	message := service.ExtractUpstreamErrorMessage(lastErr.ResponseBody)
+	service.SetOpsUpstreamError(c, lastErr.StatusCode, message, "")
+	if streamStarted {
+		writeResponsesFailoverStreamError(c, lastErr.StatusCode, code, message)
+		return
+	}
+	copyGeminiFailoverRequestID(c, lastErr.ResponseHeaders)
+	c.JSON(lastErr.StatusCode, gin.H{"error": gin.H{"type": code, "code": code, "message": message}})
+}
+
+func writeResponsesFailoverStreamError(c *gin.Context, status int, code, message string) {
+	service.MarkOpsStreamError(c, code, message, status)
+	if c != nil && c.Writer != nil && (c.Writer.Size() <= 0 || gatewayStreamHasOnlyHeartbeats(c)) {
+		writeResponsesFailedSSE(c, code, "", message)
+	}
 }

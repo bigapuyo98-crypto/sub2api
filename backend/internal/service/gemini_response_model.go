@@ -20,7 +20,7 @@ import (
 
 const geminiResponseModelMaxAttempts = 3
 
-var errGeminiResponseModelIdentityTimeout = errors.New("Cannot safely verify upstream response model before the identity timeout")
+var errGeminiResponseModelIdentityTimeout = errors.New("cannot safely verify upstream response model before the identity timeout")
 
 type geminiResponseModelRetry struct {
 	cfg         *config.Config
@@ -293,7 +293,7 @@ func (g *geminiResponseModelRetry) bufferStreamUntilModel(ctx context.Context, r
 			return err
 		}
 		if int64(len(wire)) > limit-int64(prefix.Len()) {
-			return fmt.Errorf("Cannot safely verify upstream response model before the %d-byte stream buffer limit", limit)
+			return fmt.Errorf("cannot safely verify upstream response model before the %d-byte stream buffer limit", limit)
 		}
 		_, _ = prefix.Write(wire)
 		if geminiResponseModel(payload) != "" {

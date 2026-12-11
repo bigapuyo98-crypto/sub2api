@@ -920,12 +920,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 			if errors.As(err, &mismatch) {
 				recordGeminiResponseModelStreamError(c, err)
 				if opts.protocol == geminiOpenAIProtocolResponses {
-					sse, encodeErr := apicompat.ResponsesEventToSSE(geminiResponsesModelMismatchEvent(anthState, err.Error()))
-					if encodeErr == nil {
-						_, writeErr := io.WriteString(c.Writer, sse)
-						clientDisconnect = writeErr != nil
-						flusher.Flush()
-					}
+					clientDisconnect = writeGeminiResponsesModelMismatch(c.Writer, anthState, err.Error())
 					finishReason = ""
 					return streamResult(), nil
 				}
