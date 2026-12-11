@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -123,4 +124,24 @@ func TestGeminiResponsesCompat_LateModelMismatch(t *testing.T) {
 			require.Zero(t, cache.setCalls)
 		})
 	}
+}
+
+func TestGeminiResponsesCompat_LateModelMismatchKeepsStreamUnfinished(t *testing.T) {
+	const terminalChunk = "data: " + `{"candidates":[{"content":{"parts":[{"text":"accepted"}]},"finishReason":"STOP"}]}` + "\n\n"
+	upstream := &http.Response{
+		StatusCode: http.StatusOK,
+		Body: &tnErrReader{
+			data: []byte(terminalChunk),
+			err:  &geminiResponseModelMismatchError{sentModel: "gemini-4-neon", responseModel: "gemini-4-carbon"},
+		},
+	}
+	svc := newGeminiSignalService("text/event-stream", "")
+	c, rec := newGeminiNativeTestContext(t)
+	result, err := svc.handleOpenAIStreamingResponseFromGemini(c.Request.Context(), c, upstream,
+		time.Now(), "gemini-4-neon", false, geminiOpenAIForwardOptions{protocol: geminiOpenAIProtocolResponses})
+
+	require.NoError(t, err)
+	require.False(t, result.finished)
+	require.Contains(t, rec.Body.String(), "event: response.failed\n")
+	require.NotContains(t, rec.Body.String(), "event: response.completed\n")
 }

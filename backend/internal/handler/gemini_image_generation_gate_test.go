@@ -5,8 +5,10 @@ package handler
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -55,11 +57,15 @@ func geminiImageGateEndpoints(model string) []geminiImageGateEndpoint {
 func runGeminiImageGateEndpoint(t *testing.T, ep geminiImageGateEndpoint, group *service.Group, accountPlatform string) (*httptest.ResponseRecorder, *gin.Context, *groupScopedSchedulerCache) {
 	t.Helper()
 	const accountID = int64(9411)
-	schedulerCache := &groupScopedSchedulerCache{fakeSchedulerCache: &fakeSchedulerCache{accounts: []*service.Account{{
+	account := &service.Account{
 		ID: accountID, Platform: accountPlatform, Type: service.AccountTypeAPIKey,
 		Status: service.StatusActive, Schedulable: true, Concurrency: 1,
 		AccountGroups: []service.AccountGroup{{AccountID: accountID, GroupID: group.ID}},
-	}}}}
+	}
+	if accountPlatform == service.PlatformGemini {
+		account.Credentials = map[string]any{"api_key": "test-key"}
+	}
+	schedulerCache := &groupScopedSchedulerCache{fakeSchedulerCache: &fakeSchedulerCache{accounts: []*service.Account{account}}}
 	gatewayService := service.NewGatewayService(
 		nil, &groupMapRepo{fakeGroupRepo: &fakeGroupRepo{}, groups: map[int64]*service.Group{group.ID: group}},
 		nil, nil, nil, nil, nil, nil, nil,
@@ -69,8 +75,18 @@ func runGeminiImageGateEndpoint(t *testing.T, ep geminiImageGateEndpoint, group 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	billingCacheService := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCacheService.Stop)
+	upstream := &geminiResponsesHandlerUpstreamStub{
+		respond: func(_ int, _ *http.Request, _ []byte) *http.Response {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)),
+			}
+		},
+	}
 	h := &GatewayHandler{
 		gatewayService:      gatewayService,
+		geminiCompatService: service.NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, upstream, nil, cfg),
 		billingCacheService: billingCacheService,
 		concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(&fakeConcurrencyCache{}), SSEPingFormatClaude, 0),
 		maxAccountSwitches:  1,
@@ -160,6 +176,7 @@ func TestGatewayHandlers_GeminiImageGenerationGateAllowsTextModelsAndEnabledGrou
 				}
 				recorder, _, schedulerCache := runGeminiImageGateEndpoint(t, ep, group, service.PlatformGemini)
 
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 				require.NotContains(t, recorder.Body.String(), service.ImageGenerationPermissionMessage())
 				require.NotEmpty(t, schedulerCache.queriedGroupIDs())
 			})
