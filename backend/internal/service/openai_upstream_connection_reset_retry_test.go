@@ -109,16 +109,30 @@ func openAIResetRetryStreamResponse(requestID string, body io.ReadCloser) *http.
 	}
 }
 
+type openAIResetRetryReadCloser struct {
+	io.ReadCloser
+	closeCalls int
+}
+
+func (r *openAIResetRetryReadCloser) Close() error {
+	r.closeCalls++
+	return r.ReadCloser.Close()
+}
+
 // 首字节前连接被重置：同账号重放一次后成功，客户端拿到完整响应。
 func TestOpenAIForwardRetriesConnectionResetBeforeOutputOnSameAccount(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	const firstPrelude = "event: response.created\n" +
+		`data: {"type":"response.created","response":{"id":"resp_discarded","status":"in_progress","model":"gpt-5.5-first"}}` + "\n\n"
+	firstBody := &openAIResetRetryReadCloser{ReadCloser: &openAIStreamReadThenErrorCloser{
+		reader: strings.NewReader(firstPrelude),
+		err:    syscall.ECONNRESET,
+	}}
+	retryStream := strings.Replace(openAIResetRetryCompletedStream, `"status":"in_progress"`, `"status":"in_progress","model":"gpt-5.5-retry"`, 1)
 	upstream := &openAIResetRetryUpstream{
 		responses: []*http.Response{
-			openAIResetRetryStreamResponse("rid-reset-before-output", &openAIStreamReadThenErrorCloser{
-				reader: strings.NewReader(""),
-				err:    syscall.ECONNRESET,
-			}),
-			openAIResetRetryStreamResponse("rid-retry-ok", io.NopCloser(strings.NewReader(openAIResetRetryCompletedStream))),
+			openAIResetRetryStreamResponse("rid-reset-before-output", firstBody),
+			openAIResetRetryStreamResponse("rid-retry-ok", io.NopCloser(strings.NewReader(retryStream))),
 		},
 	}
 	c, rec, body, svc := newOpenAIResetRetryForward(t, upstream, nil)
@@ -133,7 +147,11 @@ func TestOpenAIForwardRetriesConnectionResetBeforeOutputOnSameAccount(t *testing
 	require.Len(t, upstream.bodies, 2)
 	require.Equal(t, upstream.bodies[0], upstream.bodies[1], "the replay must resend the original request body")
 	require.Equal(t, 5, result.Usage.InputTokens)
+	require.Equal(t, 1, firstBody.closeCalls)
+	require.Equal(t, "gpt-5.5-retry", result.UpstreamResponseModel)
+	require.False(t, result.UpstreamResponseModelConflict)
 	require.Contains(t, rec.Body.String(), "response.completed")
+	require.NotContains(t, rec.Body.String(), "resp_discarded")
 	require.NotContains(t, rec.Body.String(), "upstream_stream_read_error")
 }
 
