@@ -505,6 +505,25 @@ func (s *UsageLogRepoSuite) TestGetByID_NotFound() {
 	s.Require().Error(err, "expected error for non-existent ID")
 }
 
+func (s *UsageLogRepoSuite) TestGetByID_RoundTripsNativeGeminiReasoningEffort() {
+	user := mustCreateUser(s.T(), s.client, &service.User{Email: "neon-usage@test.com"})
+	apiKey := mustCreateApiKey(s.T(), s.client, &service.APIKey{UserID: user.ID, Key: "sk-neon-usage", Name: "k"})
+	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "acc-neon-usage"})
+	effort := "xhigh"
+	for _, level := range []*string{&effort, nil} {
+		log := &service.UsageLog{
+			UserID: user.ID, APIKeyID: apiKey.ID, AccountID: account.ID,
+			Model: "gemini-4-neon", ReasoningEffort: level,
+		}
+		_, err := s.repo.Create(s.ctx, log)
+		s.Require().NoError(err)
+		got, err := s.repo.GetByID(s.ctx, log.ID)
+		s.Require().NoError(err)
+		s.Require().Equal(level, got.ReasoningEffort)
+		s.Require().Nil(got.RequestedReasoningEffort)
+	}
+}
+
 func (s *UsageLogRepoSuite) TestGetByID_ReturnsAccountRateMultiplier() {
 	user := mustCreateUser(s.T(), s.client, &service.User{Email: "getbyid-mult@test.com"})
 	apiKey := mustCreateApiKey(s.T(), s.client, &service.APIKey{UserID: user.ID, Key: "sk-getbyid-mult", Name: "k"})

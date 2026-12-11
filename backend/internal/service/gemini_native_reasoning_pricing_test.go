@@ -29,23 +29,31 @@ func TestGeminiNativeReasoningPricingUsesExplicitForwardedLevel(t *testing.T) {
 				{"high", map[string]any{"thinkingLevel": "high"}, "high", 2},
 				{"uppercase_high", map[string]any{"thinkingLevel": "HIGH"}, "high", 2},
 				{"snake_case_high", map[string]any{"thinking_level": "high"}, "high", 2},
+				{"uppercase_xhigh", map[string]any{"thinkingLevel": "XHIGH"}, "xhigh", 3},
+				{"xhigh_without_multiplier", map[string]any{"thinkingLevel": "xhigh"}, "xhigh", 1},
+				{"snake_case_xhigh", map[string]any{"thinking_level": " xHiGh "}, "xhigh", 3},
 				{"minimal", map[string]any{"thinkingLevel": "minimal"}, "minimal", 1.1},
 				{"low", map[string]any{"thinkingLevel": "low"}, "low", 1.2},
 				{"medium", map[string]any{"thinkingLevel": "medium"}, "medium", 1.5},
 				{"missing_level", nil, "", 1},
 				{"budget_only", map[string]any{"thinkingBudget": 24576}, "", 1},
 				{"unspecified_level", map[string]any{"thinkingLevel": "THINKING_LEVEL_UNSPECIFIED"}, "", 1},
+				{"max_is_not_a_level", map[string]any{"thinkingLevel": "MAX"}, "", 1},
 			} {
 				mode := "buffered"
 				if stream {
 					mode = "streaming"
 				}
 				t.Run(provider+"/"+mode+"/"+tc.name, func(t *testing.T) {
-					const model = "gemini-3.1-pro-high"
+					model := "gemini-3.1-pro-high"
+					if provider == "api_key" {
+						model = "gemini-4-neon"
+					}
 					request := map[string]any{
 						"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]string{"text": "hello"}}}},
 					}
-					if tc.name == "snake_case_high" {
+					snakeCase := strings.HasPrefix(tc.name, "snake_case_")
+					if snakeCase {
 						request["generation_config"] = map[string]any{"thinking_config": tc.thinking}
 					} else if tc.thinking != nil {
 						request["generationConfig"] = map[string]any{"thinkingConfig": tc.thinking}
@@ -97,7 +105,7 @@ func TestGeminiNativeReasoningPricingUsesExplicitForwardedLevel(t *testing.T) {
 					require.Len(t, upstream.requestBodies, 1)
 					forwardedPath := "generationConfig.thinkingConfig.thinkingLevel"
 					requestedLevel, _ := tc.thinking["thinkingLevel"].(string)
-					if tc.name == "snake_case_high" {
+					if snakeCase {
 						forwardedPath = "generation_config.thinking_config.thinking_level"
 						requestedLevel, _ = tc.thinking["thinking_level"].(string)
 					}
@@ -115,12 +123,16 @@ func TestGeminiNativeReasoningPricingUsesExplicitForwardedLevel(t *testing.T) {
 					billing := newGatewayRecordUsageServiceForTest(usageRepo, userRepo, &openAIRecordUsageSubRepoStub{})
 					billing.resolver = NewModelPricingResolver(nil, billing.billingService)
 					groupID := int64(77)
+					multipliers := map[string]float64{"minimal": 1.1, "low": 1.2, "medium": 1.5, "high": 2}
+					if tc.name != "xhigh_without_multiplier" {
+						multipliers["xhigh"] = 3
+					}
 					apiKey := &APIKey{ID: 10, GroupID: &groupID, Group: &Group{
 						ID: groupID, Platform: account.Platform, Status: StatusActive, Hydrated: true, RateMultiplier: 0.5,
 						ModelPricing: []ChannelModelPricing{{
 							Models: []string{model}, BillingMode: BillingModeToken,
 							InputPrice: testPtrFloat64(0.05), OutputPrice: testPtrFloat64(0.1),
-							ReasoningEffortMultipliers: map[string]float64{"minimal": 1.1, "low": 1.2, "medium": 1.5, "high": 2},
+							ReasoningEffortMultipliers: multipliers,
 						}},
 					}}
 					require.NoError(t, billing.RecordUsage(context.Background(), &RecordUsageInput{
@@ -139,15 +151,19 @@ func TestGeminiNativeReasoningPricingUsesExplicitForwardedLevel(t *testing.T) {
 
 func TestGeminiChatCompatReasoningPricingUsesForwardedEffort(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	for _, stream := range []bool{false, true} {
+	for _, tc := range []struct {
+		stream bool
+		effort string
+	}{{false, "high"}, {true, "high"}, {false, "xhigh"}, {true, "xhigh"}} {
+		stream := tc.stream
 		mode := "buffered"
 		if stream {
 			mode = "streaming"
 		}
-		t.Run(mode, func(t *testing.T) {
+		t.Run(mode+"/"+tc.effort, func(t *testing.T) {
 			const model = "gemini-3.1-pro"
 			body, err := json.Marshal(map[string]any{
-				"model": model, "stream": stream, "reasoning_effort": "high",
+				"model": model, "stream": stream, "reasoning_effort": tc.effort,
 				"messages": []map[string]string{{"role": "user", "content": "hello"}},
 			})
 			require.NoError(t, err)
@@ -178,7 +194,7 @@ func TestGeminiChatCompatReasoningPricingUsesForwardedEffort(t *testing.T) {
 				Group: &Group{ID: 77, Platform: PlatformGemini, ModelPricing: []ChannelModelPricing{{
 					Models: []string{model}, BillingMode: BillingModeToken,
 					InputPrice: testPtrFloat64(0.05), OutputPrice: testPtrFloat64(0.1),
-					ReasoningEffortMultipliers: map[string]float64{"high": 2},
+					ReasoningEffortMultipliers: map[string]float64{"high": 2, "xhigh": 3},
 				}}},
 				Tokens:          UsageTokens{InputTokens: result.Usage.InputTokens, OutputTokens: result.Usage.OutputTokens},
 				ReasoningEffort: optionalStringValue(result.ReasoningEffort), RateMultiplier: 1,

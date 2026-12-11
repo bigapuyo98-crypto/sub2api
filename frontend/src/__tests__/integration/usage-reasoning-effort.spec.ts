@@ -259,7 +259,7 @@ describe('usage reasoning effort page display', () => {
     expect(wrapper.text()).not.toContain('XHigh')
   })
 
-  it('admin usage page shows requested and mapped effort after the column is enabled', async () => {
+  it('admin usage page shows both efforts by default and lets the user hide the column', async () => {
     const wrapper = mount(AdminUsageView, {
       global: {
         stubs: {
@@ -276,16 +276,14 @@ describe('usage reasoning effort page display', () => {
     })
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="reasoning-effort-cell"]').exists()).toBe(false)
-
-    await wrapper.get('[data-testid="usage-column-settings"]').trigger('click')
-    await wrapper.get('[data-testid="usage-column-toggle-reasoning_effort"]').trigger('click')
-    await flushPromises()
-
     const cell = reasoningCellText(wrapper)
     expect(cell).toContain('Max')
     expect(cell).toContain('XHigh')
     expect(cell).toContain('↳')
+
+    await wrapper.get('[data-testid="usage-column-settings"]').trigger('click')
+    await wrapper.get('[data-testid="usage-column-toggle-reasoning_effort"]').trigger('click')
+    expect(wrapper.find('[data-testid="reasoning-effort-cell"]').exists()).toBe(false)
   })
 
   it('admin usage page shows a single value when reasoning effort was not mapped', async () => {
@@ -309,10 +307,6 @@ describe('usage reasoning effort page display', () => {
         },
       },
     })
-    await flushPromises()
-
-    await wrapper.get('[data-testid="usage-column-settings"]').trigger('click')
-    await wrapper.get('[data-testid="usage-column-toggle-reasoning_effort"]').trigger('click')
     await flushPromises()
 
     const cell = reasoningCellText(wrapper)

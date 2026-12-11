@@ -40,6 +40,8 @@ const messages: Record<string, string> = {
 	'usage.sentUpstreamModel': 'Sent upstream model',
 	'usage.upstreamResponseModel': 'Upstream response model',
 	'usage.upstreamModelMismatch': 'Upstream model mismatch',
+  'usage.reasoningEffort': 'Reasoning effort',
+  'usage.requestedReasoningEffort': 'Requested reasoning effort',
 	'common.yes': 'Yes',
 	'common.no': 'No',
 }
@@ -96,10 +98,6 @@ vi.mock('@/stores/app', () => ({
     showSuccess: vi.fn(),
     showInfo: vi.fn(),
   }),
-}))
-
-vi.mock('@/utils/format', () => ({
-  formatReasoningEffort: (value: string | null | undefined) => value ?? '-',
 }))
 
 vi.mock('vue-i18n', async () => {
@@ -166,10 +164,10 @@ const GroupDistributionChartStub = {
   `,
 }
 
-const mountRouteFilteredUsageView = () => mount(UsageView, {
+const mountRouteFilteredUsageView = (renderUsageTable = false) => mount(UsageView, {
   global: { stubs: {
     AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
-    UsageTable: true, UsageExportProgress: true, UsageCleanupDialog: true,
+    UsageTable: !renderUsageTable, UsageExportProgress: true, UsageCleanupDialog: true,
     UserBalanceHistoryModal: true, Pagination: true, Select: true,
     DateRangePicker: true, Icon: true, TokenUsageTrend: true,
     ModelDistributionChart: true, GroupDistributionChart: true,
@@ -479,6 +477,56 @@ describe('admin UsageView request ID column visibility', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it.each([
+    { name: 'missing settings', saved: null, version: null, visible: true, requestId: false },
+    { name: 'invalid JSON', saved: '[', version: null, visible: true, requestId: false },
+    { name: 'explicitly hidden', saved: '["reasoning_effort"]', version: 'upstream-request-id-hidden-by-default', visible: false, requestId: true },
+    { name: 'legacy hidden setting', saved: '["reasoning_effort"]', version: null, visible: false, requestId: false },
+    { name: 'no explicitly hidden columns', saved: '[]', version: 'upstream-request-id-hidden-by-default', visible: true, requestId: true },
+  ])('renders the reasoning effort column for $name', async ({ saved, version, visible, requestId }) => {
+    vi.mocked(localStorage.getItem).mockImplementation(key => {
+      if (key === 'usage-hidden-columns') return saved
+      if (key === 'usage-hidden-columns-version') return version
+      return null
+    })
+    list.mockResolvedValue({
+      items: [
+        { id: 1, model: 'gemini-4-neon', reasoning_effort: 'xhigh', total_cost: 0, actual_cost: 0 },
+        { id: 2, model: 'gemini-4-neon', total_cost: 0, actual_cost: 0 },
+      ],
+      total: 2,
+      pages: 1,
+    })
+    const wrapper = mountRouteFilteredUsageView(true)
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+
+    const headers = wrapper.findAll('th').map(header => header.text())
+    expect(headers.includes('Reasoning effort')).toBe(visible)
+    expect(headers.includes('Request ID')).toBe(requestId)
+    expect(wrapper.findAll('[data-testid="reasoning-effort-cell"]').map(cell => cell.text()))
+      .toEqual(visible ? ['XHigh', '-'] : [])
+    wrapper.unmount()
+  })
+
+  it('persists a reasoning effort column toggle across a remount', async () => {
+    const storage = new Map<string, string>()
+    vi.mocked(localStorage.getItem).mockImplementation(key => storage.get(key) ?? null)
+    vi.mocked(localStorage.setItem).mockImplementation((key, value) => { storage.set(key, value) })
+
+    const wrapper = mountRouteFilteredUsageView(true)
+    await wrapper.vm.$nextTick()
+    await wrapper.get('button[title="admin.users.columnSettings"]').trigger('click')
+    await wrapper.get('[data-testid="usage-column-toggle-reasoning_effort"]').trigger('click')
+    expect(JSON.parse(storage.get('usage-hidden-columns') ?? '[]')).toContain('reasoning_effort')
+    wrapper.unmount()
+
+    const reloaded = mountRouteFilteredUsageView(true)
+    await reloaded.vm.$nextTick()
+    expect(reloaded.findAll('th').map(header => header.text())).not.toContain('Reasoning effort')
+    reloaded.unmount()
   })
 
   it('keeps request ID hidden by default and allows enabling it from column settings', async () => {
@@ -816,6 +864,27 @@ describe('admin UsageView Excel export', () => {
 	afterEach(() => {
 		vi.useRealTimers()
 	})
+
+  it('exports native Gemini reasoning effort through the real formatter', async () => {
+    exportList.mockResolvedValueOnce({
+      items: [
+        { model: 'gemini-4-neon', reasoning_effort: 'xhigh', total_cost: 0 },
+        { model: 'gemini-4-neon', total_cost: 0 },
+      ],
+      total: 2,
+    })
+    const wrapper = mountRouteFilteredUsageView()
+    await (wrapper.vm as any).exportToExcel()
+
+    const headers = aoaToSheet.mock.calls[0][0][0]
+    const columns = ['Requested reasoning effort', 'Reasoning effort'].map(label => headers.indexOf(label))
+    expect(sheetAddAoa.mock.calls[0][1].map(row => columns.map(column => row[column]))).toEqual([
+      ['XHigh', 'XHigh'],
+      ['-', '-'],
+    ])
+    expect(saveAs).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
 
 	it('exports requested, sent, response, and mismatch as separate admin columns', async () => {
 		const wrapper = mountRouteFilteredUsageView()

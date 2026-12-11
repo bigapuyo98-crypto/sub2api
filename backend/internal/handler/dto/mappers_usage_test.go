@@ -255,6 +255,20 @@ func TestUsageLogFromService_OmitsUpstreamReasoningEffortWhenUnmapped(t *testing
 	require.NotContains(t, string(adminJSON), "upstream_reasoning_effort")
 }
 
+func TestUsageLogFromService_UsesNativeGeminiEffortWithoutRequestedOverride(t *testing.T) {
+	t.Parallel()
+
+	effort := "xhigh"
+	adminDTO := UsageLogFromServiceAdmin(&service.UsageLog{
+		Model:           "gemini-4-neon",
+		ReasoningEffort: &effort,
+	})
+	adminJSON, err := json.Marshal(adminDTO)
+	require.NoError(t, err)
+	require.Contains(t, string(adminJSON), `"reasoning_effort":"xhigh"`)
+	require.NotContains(t, string(adminJSON), "upstream_reasoning_effort")
+}
+
 func TestUsageLogFromService_FallsBackToLegacyModelWhenRequestedModelMissing(t *testing.T) {
 	t.Parallel()
 
