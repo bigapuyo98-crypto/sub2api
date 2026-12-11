@@ -1367,10 +1367,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if reqStream {
 			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
 			if err != nil {
-				// #8933: the upstream stream was reset after the connection was
-				// established but before any byte reached the client. Replay once on
-				// the same account; the reset is a transport incident, not an account
-				// failure, so no failover/health bookkeeping is involved.
+				// #8933：连接断开且客户端尚未收到输出时，原账号可重试一次，独立于状态恢复预算。
 				var resetFailoverErr *UpstreamFailoverError
 				if !connectionResetRetryUsed && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
 					c, upstreamReq, ctx, attemptOutputSizeBefore, resetFailoverErr.ConnectionResetBeforeOutput,
@@ -1378,8 +1375,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					connectionResetRetryUsed = true
 					if resp.Body != nil {
 						_ = resp.Body.Close()
+						responseBodyClosed = true
 					}
 					logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying once on the same account after upstream stream connection reset before any client output (account: %s): %v", account.Name, err)
+					beginUpstreamResponseModelObservation(c)
 					continue
 				}
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {

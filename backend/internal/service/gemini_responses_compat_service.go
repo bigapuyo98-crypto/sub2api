@@ -202,6 +202,26 @@ func (s *GeminiMessagesCompatService) writeGeminiResponsesJSON(
 	return nil
 }
 
+func geminiResponsesModelMismatchEvent(state *apicompat.AnthropicEventToResponsesState, message string) apicompat.ResponsesStreamEvent {
+	id := state.ResponseID
+	if id == "" {
+		id = "resp_" + randomHex(12)
+	}
+	return apicompat.ResponsesStreamEvent{
+		Type:           "response.failed",
+		SequenceNumber: state.SequenceNumber,
+		Response: &apicompat.ResponsesResponse{
+			ID:        id,
+			Object:    "response",
+			CreatedAt: state.Created,
+			Model:     state.Model,
+			Status:    "failed",
+			Output:    []apicompat.ResponsesOutput{},
+			Error:     &apicompat.ResponsesError{Code: "response_model_mismatch", Message: message},
+		},
+	}
+}
+
 func (s *GeminiMessagesCompatService) writeGeminiResponsesError(c *gin.Context, status int, errType, code, param, message string) error {
 	MarkResponseCommitted(c)
 	errBody := gin.H{

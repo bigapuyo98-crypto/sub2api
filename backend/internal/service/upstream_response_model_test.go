@@ -8,6 +8,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUpstreamResponseModelObserver_NilSafe(t *testing.T) {
+	var observer *upstreamResponseModelObserver
+	t.Run("generic", func(t *testing.T) {
+		require.NotPanics(t, func() { observer.Observe("gemini-4-neon", false) })
+	})
+	t.Run("gemini", func(t *testing.T) {
+		require.NotPanics(t, func() { observer.ObserveGemini([]byte(`{"modelVersion":"gemini-4-neon"}`)) })
+	})
+}
+
 func TestUpstreamResponseModelObserverTerminalWinsAndRecordsConflict(t *testing.T) {
 	observer := &upstreamResponseModelObserver{}
 

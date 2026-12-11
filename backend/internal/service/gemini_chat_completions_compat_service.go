@@ -29,7 +29,6 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 	account *Account,
 	body []byte,
 ) (*ForwardResult, error) {
-	beginUpstreamResponseModelObservation(c)
 	startTime := time.Now()
 
 	var ccReq apicompat.ChatCompletionsRequest
@@ -93,6 +92,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	startTime time.Time,
 	opts geminiOpenAIForwardOptions,
 ) (*ForwardResult, error) {
+	observer := beginUpstreamResponseModelObservation(c)
 	var req struct {
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
@@ -312,7 +312,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
 		}
 		collectedBytes, _ := json.Marshal(collected)
-		upstreamResponseModelObserverFromContext(c).ObserveGemini(collectedBytes)
+		observer.ObserveGemini(collectedBytes)
 		responsesResp, usageObj2, err := geminiResponseToResponses(collected, originalModel, collectedBytes, usageObj)
 		if err != nil {
 			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
@@ -919,6 +919,16 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 			var mismatch *geminiResponseModelMismatchError
 			if errors.As(err, &mismatch) {
 				recordGeminiResponseModelStreamError(c, err)
+				if opts.protocol == geminiOpenAIProtocolResponses {
+					sse, encodeErr := apicompat.ResponsesEventToSSE(geminiResponsesModelMismatchEvent(anthState, err.Error()))
+					if encodeErr == nil {
+						_, writeErr := io.WriteString(c.Writer, sse)
+						clientDisconnect = writeErr != nil
+						flusher.Flush()
+					}
+					finishReason = ""
+					return streamResult(), nil
+				}
 				payload, _ := json.Marshal(gin.H{"error": gin.H{"type": "upstream_error", "code": "response_model_mismatch", "message": err.Error()}})
 				_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", payload)
 				flusher.Flush()

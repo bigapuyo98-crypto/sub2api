@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -105,6 +107,28 @@ func TestGeminiHeaderOverride_ForwardClaudeAndChatCompat(t *testing.T) {
 	}
 }
 
+func TestGeminiHeaderOverride_ForwardResponses(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(strconv.FormatBool(stream), func(t *testing.T) {
+			responseBody := geminiHeaderOverrideTestResponse
+			if stream {
+				responseBody = "data: " + responseBody + "\n\n"
+			}
+			svc, upstream := newGeminiHeaderOverrideTestService(responseBody)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx := WithHeaderOverrideRequestScope(context.Background(), 7, 31, nil)
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", nil)
+			body := []byte(`{"model":"` + geminiHeaderOverrideTestModel + `","input":"hi","store":false,"stream":` + strconv.FormatBool(stream) + `}`)
+
+			_, err := svc.ForwardAsResponses(ctx, c, geminiHeaderOverrideTestAccount(true), body)
+
+			require.NoError(t, err)
+			requireGeminiHeaderOverrideApplied(t, upstream.lastReq)
+			require.Equal(t, "u-7", getHeaderRaw(upstream.lastReq.Header, "x-end-user"))
+		})
+	}
+}
+
 func TestGeminiHeaderOverride_AuxiliaryEndpoints(t *testing.T) {
 	ctx := context.Background()
 	account := geminiHeaderOverrideTestAccount(true)
@@ -112,9 +136,10 @@ func TestGeminiHeaderOverride_AuxiliaryEndpoints(t *testing.T) {
 
 	t.Run("forwardGeminiModelsGET", func(t *testing.T) {
 		svc, upstream := newGeminiHeaderOverrideTestService(`{"models":[]}`)
-		_, err := svc.forwardGeminiModelsGET(ctx, account, "/v1beta/models")
+		_, err := svc.forwardGeminiModelsGET(ctx, account, "/v1beta/models", url.Values{"pageSize": {"20"}})
 		require.NoError(t, err)
 		requireGeminiHeaderOverrideApplied(t, upstream.lastReq)
+		require.Equal(t, "20", upstream.lastReq.URL.Query().Get("pageSize"))
 	})
 
 	t.Run("doUpstream", func(t *testing.T) {

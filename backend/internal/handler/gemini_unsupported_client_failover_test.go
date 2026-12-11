@@ -93,6 +93,11 @@ var geminiUnsupportedClientHandlerEntrypoints = []struct {
 			fmt.Sprintf(`{"model":"gemini-2.5-pro","stream":%t,"messages":[{"role":"user","content":"hi"}]}`, stream),
 			nil, env.h.ChatCompletions)
 	}},
+	{"responses", func(env *cachedBillingEnv, stream bool) *httptest.ResponseRecorder {
+		return env.serve(http.MethodPost, "/v1/responses",
+			fmt.Sprintf(`{"model":"gemini-2.5-pro","stream":%t,"input":"hi","store":false}`, stream),
+			nil, env.h.Responses)
+	}},
 }
 
 func TestGeminiAgentRouterUnsupportedClientFailover_ChangesKeyOnce(t *testing.T) {

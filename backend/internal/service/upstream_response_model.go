@@ -39,6 +39,9 @@ type upstreamResponseModelObserver struct {
 }
 
 func (o *upstreamResponseModelObserver) Observe(model string, terminal bool) {
+	if o == nil {
+		return
+	}
 	model = normalizeObservedUpstreamResponseModel(model)
 	if model == "" {
 		return
@@ -160,6 +163,9 @@ func normalizeObservedAnthropicSpeed(raw string) string {
 }
 
 func (o *upstreamResponseModelObserver) ObserveGemini(payload []byte) {
+	if o == nil {
+		return
+	}
 	// Gemini streaming has no universal terminal event carrying modelVersion;
 	// treating each declaration as terminal retains the latest chunk.
 	o.Observe(geminiResponseModel(payload), true)

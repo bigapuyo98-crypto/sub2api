@@ -141,6 +141,10 @@ var geminiModelRetryEntrypoints = []struct {
 		body := []byte(fmt.Sprintf(`{"model":%q,"stream":%t,"messages":[{"role":"user","content":"hi"}]}`, model, stream))
 		return svc.ForwardAsChatCompletions(ctx, c, account, body)
 	}},
+	{"responses", func(ctx context.Context, c *gin.Context, svc *GeminiMessagesCompatService, account *Account, model string, stream bool) (*ForwardResult, error) {
+		body := []byte(fmt.Sprintf(`{"model":%q,"stream":%t,"input":"hi","store":false}`, model, stream))
+		return svc.ForwardAsResponses(ctx, c, account, body)
+	}},
 }
 
 func TestGeminiAgentRouterModelRetry_AllEntrypoints(t *testing.T) {
@@ -539,6 +543,8 @@ func TestGeminiAgentRouterModelRetry_LateMismatchStopsWithoutReplay(t *testing.T
 				require.Contains(t, rec.Body.String(), `"type":"api_error"`)
 			} else if entry.name == "chat_completions" {
 				require.Contains(t, rec.Body.String(), `"type":"upstream_error"`)
+			} else if entry.name == "responses" {
+				require.Contains(t, rec.Body.String(), "event: response.failed\n")
 			} else {
 				require.Contains(t, rec.Body.String(), `"code":502`)
 			}

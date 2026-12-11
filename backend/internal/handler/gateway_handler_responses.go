@@ -673,7 +673,16 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 		statusCode = lastErr.StatusCode
 	}
 	status, code, message := statusCode, "server_error", "All available accounts exhausted"
-	if lastErr != nil && lastErr.IsCredentialFailure() {
+	if lastErr != nil && lastErr.Reason == service.GeminiUnsupportedClientReason {
+		code = "upstream_error"
+		message = service.ExtractUpstreamErrorMessage(lastErr.ResponseBody)
+		service.SetOpsUpstreamError(c, status, message, "")
+		if !streamStarted {
+			copyGeminiFailoverRequestID(c, lastErr.ResponseHeaders)
+			c.JSON(status, gin.H{"error": gin.H{"type": code, "code": code, "message": message}})
+			return
+		}
+	} else if lastErr != nil && lastErr.IsCredentialFailure() {
 		status, message = credentialFailoverClientResponse(lastErr)
 	} else if lastErr != nil && lastErr.IsOpenAICapacityShed() && strings.TrimSpace(lastErr.ClientMessage) != "" {
 		status = lastErr.ClientStatusCode

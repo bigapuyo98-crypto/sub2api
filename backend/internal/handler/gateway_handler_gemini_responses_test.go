@@ -149,3 +149,68 @@ func TestGatewayHandlerResponses_RoutesGeminiGroupNativelyWithPreviousResponseID
 	require.Equal(t, "Remembered 777.", gjson.GetBytes(upstream.bodies[1], "contents.1.parts.0.text").String())
 	require.Equal(t, "What was the number?", gjson.GetBytes(upstream.bodies[1], "contents.2.parts.0.text").String())
 }
+
+func TestGeminiResponsesUnsupportedClientExhaustion(t *testing.T) {
+	const request = `{"model":"gemini-2.5-pro","stream":true,"input":"hi","store":false}`
+	for _, tc := range []struct {
+		name, prefix string
+		heartbeat    bool
+	}{
+		{name: "uncommitted"},
+		{name: "heartbeat", prefix: ": ping\n\n", heartbeat: true},
+		{name: "semantic", prefix: "event: response.output_text.delta\ndata: {}\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, upstream := newGeminiUnsupportedClientEnv(t, map[int64]bool{900: true}, 900)
+			var c *gin.Context
+			rec := env.serve(http.MethodPost, "/v1/responses", request, nil, func(requestContext *gin.Context) {
+				c = requestContext
+				if tc.prefix == "" {
+					env.h.Responses(c)
+					return
+				}
+				c.Writer.Header().Set("Content-Type", "text/event-stream")
+				n, err := c.Writer.WriteString(tc.prefix)
+				require.NoError(t, err)
+				if tc.heartbeat {
+					recordGatewayStreamHeartbeat(c, n)
+				}
+				c.Writer.Flush()
+				_, err = env.h.geminiCompatService.ForwardAsResponses(c.Request.Context(), c, env.accounts[900], []byte(request))
+				var failoverErr *service.UpstreamFailoverError
+				require.ErrorAs(t, err, &failoverErr)
+				require.Equal(t, service.GeminiUnsupportedClientReason, failoverErr.Reason)
+				env.h.handleResponsesFailoverExhausted(c, failoverErr, true)
+			})
+
+			require.Equal(t, []int64{900}, upstream.hits)
+			message := gjson.Get(geminiUnsupportedClientHandlerBody(900), "error.message").String()
+			status, _ := c.Get(service.OpsUpstreamStatusCodeKey)
+			require.Equal(t, http.StatusBadRequest, status)
+			if tc.prefix == "" {
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Equal(t, "ar-rejection-900", rec.Result().Header.Get("x-request-id"))
+				require.Equal(t, "upstream_error", gjson.Get(rec.Body.String(), "error.type").String())
+				require.Equal(t, "upstream_error", gjson.Get(rec.Body.String(), "error.code").String())
+				require.Equal(t, message, gjson.Get(rec.Body.String(), "error.message").String())
+				return
+			}
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Empty(t, rec.Result().Header.Get("x-request-id"))
+			streamErrors := service.GetOpsStreamErrors(c)
+			require.Len(t, streamErrors, 1)
+			require.Equal(t, http.StatusBadRequest, streamErrors[0].UpstreamStatus)
+			require.Equal(t, message, streamErrors[0].UpstreamMessage)
+			require.NotEmpty(t, streamErrors[0].UpstreamErrors)
+			require.Equal(t, "ar-rejection-900", streamErrors[0].UpstreamErrors[len(streamErrors[0].UpstreamErrors)-1].UpstreamRequestID)
+			if tc.heartbeat {
+				require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.failed\n"))
+				_, payload, _ := strings.Cut(rec.Body.String(), "\ndata: ")
+				require.Equal(t, "upstream_error", gjson.Get(payload, "response.error.code").String())
+				require.Equal(t, message, gjson.Get(payload, "response.error.message").String())
+			} else {
+				require.Equal(t, tc.prefix, rec.Body.String())
+			}
+		})
+	}
+}
