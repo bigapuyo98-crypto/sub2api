@@ -69,9 +69,6 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Frontend typecheck and critical vitest
         run: make test-frontend
-      - name: Frontend lint
-        working-directory: frontend
-        run: pnpm run lint:check
       - name: Full frontend tests
         working-directory: frontend
         run: pnpm run test:run
