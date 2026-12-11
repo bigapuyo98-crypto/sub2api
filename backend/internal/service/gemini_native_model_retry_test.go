@@ -229,6 +229,10 @@ func TestGeminiAgentRouterModelRetry_ExhaustionSharesAttemptBudget(t *testing.T)
 					} else {
 						require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
 					}
+					if entry.name == "responses" {
+						require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+						require.True(t, IsResponseCommitted(c))
+					}
 				})
 			}
 		}
@@ -487,6 +491,10 @@ func TestGeminiAgentRouterModelRetry_SharedWindowBoundsRetryHeaders(t *testing.T
 			require.Equal(t, 2, upstream.calls)
 			require.Equal(t, http.StatusBadGateway, rec.Code)
 			require.Contains(t, rec.Body.String(), "identity timeout")
+			if entry.name == "responses" {
+				require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+				require.True(t, IsResponseCommitted(c))
+			}
 			var failoverErr *UpstreamFailoverError
 			require.False(t, errors.As(err, &failoverErr))
 		})
@@ -495,22 +503,30 @@ func TestGeminiAgentRouterModelRetry_SharedWindowBoundsRetryHeaders(t *testing.T
 
 func TestGeminiAgentRouterModelRetry_SharedWindowBoundsBackoff(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	svc, upstream, _ := newGeminiSingleCheckService(
-		geminiSequenceUpstreamResponse{status: http.StatusOK, body: `{"modelVersion":"3.1-flash-lite-05-2026"}`},
-		geminiSequenceUpstreamResponse{status: http.StatusServiceUnavailable, body: geminiRetryTest503Body},
-	)
-	svc.cfg.Gateway.StreamDataIntervalTimeout = 1
-	svc.cfg.Gateway.MaxSameAccountRetriesGemini = 10
-	c, rec := newGeminiNativeTestContext(t)
-	started := time.Now()
+	for _, entry := range geminiModelRetryEntrypoints {
+		t.Run(entry.name, func(t *testing.T) {
+			svc, upstream, _ := newGeminiSingleCheckService(
+				geminiSequenceUpstreamResponse{status: http.StatusOK, body: `{"modelVersion":"3.1-flash-lite-05-2026"}`},
+				geminiSequenceUpstreamResponse{status: http.StatusServiceUnavailable, body: geminiRetryTest503Body},
+			)
+			svc.cfg.Gateway.StreamDataIntervalTimeout = 1
+			svc.cfg.Gateway.MaxSameAccountRetriesGemini = 10
+			c, rec := newGeminiNativeTestContext(t)
+			started := time.Now()
 
-	_, err := geminiModelRetryEntrypoints[0].forward(context.Background(), c, svc, geminiAgentRouterTestAccount(), "gemini-4-neon", false)
+			_, err := entry.forward(context.Background(), c, svc, geminiAgentRouterTestAccount(), "gemini-4-neon", false)
 
-	require.Error(t, err)
-	require.Less(t, time.Since(started), 2*time.Second)
-	require.Equal(t, 2, upstream.calls)
-	require.Equal(t, http.StatusBadGateway, rec.Code)
-	require.Contains(t, rec.Body.String(), "identity timeout")
+			require.Error(t, err)
+			require.Less(t, time.Since(started), 2*time.Second)
+			require.Equal(t, 2, upstream.calls)
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Contains(t, rec.Body.String(), "identity timeout")
+			if entry.name == "responses" {
+				require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+				require.True(t, IsResponseCommitted(c))
+			}
+		})
+	}
 }
 
 func TestGeminiAgentRouterModelRetry_LateMismatchStopsWithoutReplay(t *testing.T) {

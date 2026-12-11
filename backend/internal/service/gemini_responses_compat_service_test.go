@@ -126,6 +126,44 @@ func TestGeminiResponsesCompat_LateModelMismatch(t *testing.T) {
 	}
 }
 
+func TestGeminiResponsesCompat_LateModelMismatchAfterCustomToolKeepsSequence(t *testing.T) {
+	body := "data: " + `{"modelVersion":"gemini-4-neon","candidates":[{"content":{"parts":[{"functionCall":{"name":"apply_patch","args":{"input":"abc"}}}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}` + "\n\n" +
+		"data: " + `{"modelVersion":"gemini-4-carbon","candidates":[{"content":{"parts":[{"text":"rejected answer"}]}}]}` + "\n\n"
+	svc, upstream, _ := newGeminiSingleCheckService(geminiSequenceUpstreamResponse{status: http.StatusOK, body: body})
+	svc.cfg.Gateway.MaxSameAccountRetriesGemini = 3
+	cache := &geminiResponsesStateMemoryCache{}
+	svc.cache = cache
+	c, rec := newGeminiNativeTestContext(t)
+	c.Request.URL.Path = "/v1/responses"
+	request := []byte(`{"model":"gemini-4-neon","input":"hi","stream":true,"store":true,"tools":[{"type":"custom","name":"apply_patch","description":"patch"}]}`)
+
+	result, err := svc.ForwardAsResponses(c.Request.Context(), c, geminiAgentRouterTestAccount(), request)
+
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, 1, upstream.calls)
+	require.Equal(t, 3, result.Usage.InputTokens)
+	require.Equal(t, 2, result.Usage.OutputTokens)
+	require.Zero(t, cache.setCalls)
+	var eventTypes []string
+	var sequences []int64
+	for _, frame := range strings.Split(strings.TrimSpace(rec.Body.String()), "\n\n") {
+		name, data, ok := strings.Cut(frame, "\ndata: ")
+		require.True(t, ok, "SSE 帧缺少 data：%s", frame)
+		event := gjson.Parse(data)
+		eventType := event.Get("type").String()
+		require.Equal(t, "event: "+eventType, name)
+		require.True(t, event.Get("sequence_number").Exists())
+		eventTypes = append(eventTypes, eventType)
+		sequences = append(sequences, event.Get("sequence_number").Int())
+		if eventType == "response.output_item.added" {
+			require.Equal(t, "custom_tool_call", event.Get("item.type").String())
+		}
+	}
+	require.Equal(t, []string{"response.created", "response.output_item.added", "response.failed"}, eventTypes)
+	require.Equal(t, []int64{0, 1, 2}, sequences)
+}
+
 func TestGeminiResponsesCompat_LateModelMismatchKeepsStreamUnfinished(t *testing.T) {
 	const terminalChunk = "data: " + `{"candidates":[{"content":{"parts":[{"text":"accepted"}]},"finishReason":"STOP"}]}` + "\n\n"
 	upstream := &http.Response{

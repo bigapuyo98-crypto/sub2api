@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -221,18 +220,6 @@ func geminiResponsesModelMismatchEvent(state *apicompat.AnthropicEventToResponse
 			Error:     &apicompat.ResponsesError{Code: "response_model_mismatch", Message: message},
 		},
 	}
-}
-
-func writeGeminiResponsesModelMismatch(writer gin.ResponseWriter, state *apicompat.AnthropicEventToResponsesState, message string) bool {
-	sse, err := apicompat.ResponsesEventToSSE(geminiResponsesModelMismatchEvent(state, message))
-	if err != nil {
-		return false
-	}
-	if _, err := io.WriteString(writer, sse); err != nil {
-		return true
-	}
-	writer.Flush()
-	return false
 }
 
 func (s *GeminiMessagesCompatService) writeGeminiResponsesError(c *gin.Context, status int, errType, code, param, message string) error {

@@ -163,7 +163,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		if err != nil {
 			if errors.Is(err, errGeminiResponseModelIdentityTimeout) {
 				setOpsUpstreamError(c, http.StatusBadGateway, err.Error(), "")
-				return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", err.Error())
+				return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", err.Error())
 			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
@@ -216,7 +216,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
-					return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", err.Error())
+					return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", err.Error())
 				}
 				continue
 			}
@@ -233,7 +233,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", checkErr.Error())
+			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", checkErr.Error())
 		}
 		if retry {
 			continue
@@ -920,7 +920,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 			if errors.As(err, &mismatch) {
 				recordGeminiResponseModelStreamError(c, err)
 				if opts.protocol == geminiOpenAIProtocolResponses {
-					clientDisconnect = writeGeminiResponsesModelMismatch(c.Writer, anthState, err.Error())
+					emitResponsesEvents([]apicompat.ResponsesStreamEvent{geminiResponsesModelMismatchEvent(anthState, err.Error())})
 					finishReason = ""
 					return streamResult(), nil
 				}
