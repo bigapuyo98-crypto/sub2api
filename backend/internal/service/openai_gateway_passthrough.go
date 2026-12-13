@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1342,76 +1343,92 @@ func openAIStreamAddedEventStartsClientOutput(payload []byte, eventType string) 
 
 	switch strings.TrimSpace(eventType) {
 	case "response.output_item.added":
+		return openAIStreamAddedItemStartsClientOutput(gjson.GetBytes(payload, "item"))
+	case "response.output_item.done":
+		// 只有 message 按文本判定；工具、reasoning 等条目完成即提交（参数可以为空）。
 		item := gjson.GetBytes(payload, "item")
-		if !item.Exists() || !item.IsObject() {
-			return true
-		}
-		switch strings.TrimSpace(item.Get("type").String()) {
-		case "reasoning":
-			if item.Get("encrypted_content").String() != "" {
-				return true
-			}
-			summary := item.Get("summary")
-			if !summary.IsArray() {
-				return false
-			}
-			for _, part := range summary.Array() {
-				if strings.TrimSpace(part.Get("type").String()) != "summary_text" || part.Get("text").String() != "" {
-					return true
-				}
-			}
-			return false
-		case "message":
-			content := item.Get("content")
-			if !content.IsArray() {
-				return false
-			}
-			for _, part := range content.Array() {
-				switch strings.TrimSpace(part.Get("type").String()) {
-				case "output_text":
-					if part.Get("text").String() != "" {
-						return true
-					}
-				case "refusal":
-					if part.Get("refusal").String() != "" {
-						return true
-					}
-				default:
-					return true
-				}
-			}
-			return false
-		case "function_call":
-			return item.Get("arguments").String() != ""
-		case "custom_tool_call":
-			return item.Get("input").String() != ""
-		case "compaction":
-			return item.Get("encrypted_content").String() != ""
-		default:
-			return true
-		}
-	case "response.content_part.added", "response.content_part.done":
-		part := gjson.GetBytes(payload, "part")
-		if !part.Exists() || !part.IsObject() {
-			return true
-		}
-		switch strings.TrimSpace(part.Get("type").String()) {
-		case "output_text":
-			return part.Get("text").String() != ""
-		case "refusal":
-			return part.Get("refusal").String() != ""
-		default:
-			return true
-		}
-	case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
-		part := gjson.GetBytes(payload, "part")
-		if !part.Exists() || !part.IsObject() || strings.TrimSpace(part.Get("type").String()) != "summary_text" {
-			return true
-		}
-		return part.Get("text").String() != ""
+		return strings.TrimSpace(item.Get("type").String()) != "message" || openAIResponsesMessageItemHasVisibleText(item)
+	default:
+		// 调用方只分发 content_part / reasoning_summary_part 的 added 与 done。
+		return openAIStreamPartStartsClientOutput(gjson.GetBytes(payload, "part"))
+	}
+}
+
+func openAIStreamAddedItemStartsClientOutput(item gjson.Result) bool {
+	if !item.IsObject() {
+		return true
+	}
+	switch strings.TrimSpace(item.Get("type").String()) {
+	case "reasoning":
+		return openAIStreamReasoningItemStartsClientOutput(item)
+	case "message":
+		return openAIResponsesMessageItemHasVisibleText(item)
+	case "function_call":
+		return item.Get("arguments").String() != ""
+	case "custom_tool_call":
+		return item.Get("input").String() != ""
+	case "compaction":
+		return item.Get("encrypted_content").String() != ""
 	default:
 		return true
 	}
+}
+
+func openAIStreamReasoningItemStartsClientOutput(item gjson.Result) bool {
+	if item.Get("encrypted_content").String() != "" {
+		return true
+	}
+	summary := item.Get("summary")
+	if !summary.IsArray() {
+		return false
+	}
+	for _, part := range summary.Array() {
+		if openAIStreamPartStartsClientOutput(part) {
+			return true
+		}
+	}
+	return false
+}
+
+// 文本类片段只有非空白内容才算输出；未知片段类型按输出处理。
+func openAIStreamPartStartsClientOutput(part gjson.Result) bool {
+	if !part.IsObject() {
+		return true
+	}
+	switch strings.TrimSpace(part.Get("type").String()) {
+	case "output_text", "summary_text":
+		return strings.TrimSpace(part.Get("text").String()) != ""
+	case "refusal":
+		return strings.TrimSpace(part.Get("refusal").String()) != ""
+	default:
+		return true
+	}
+}
+
+// 部分上游在每个回复前先推一条只含空白的占位 message；文本只含空白时不算输出，
+// 否则其后的 failed 无法安全重放。工具参数里的空白是协议内容，照常算输出。
+func openAIStreamTextStartsOutput(eventType, value string) bool {
+	switch eventType {
+	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta",
+		"response.function_call_arguments.done", "response.custom_tool_call_input.done":
+		return value != ""
+	default:
+		return strings.TrimSpace(value) != ""
+	}
+}
+
+// 携带文本的流事件 → 文本字段。
+var openAIStreamClientTextField = map[string]string{
+	"response.output_text.delta":             "delta",
+	"response.reasoning_summary_text.delta":  "delta",
+	"response.reasoning_text.delta":          "delta",
+	"response.function_call_arguments.delta": "delta",
+	"response.custom_tool_call_input.delta":  "delta",
+	"response.refusal.delta":                 "delta",
+	"response.output_text.done":              "text",
+	"response.reasoning_summary_text.done":   "text",
+	"response.reasoning_text.done":           "text",
+	"response.refusal.done":                  "refusal",
 }
 
 func openAIStreamDataStartsClientOutput(data, eventType string) bool {
@@ -1419,8 +1436,8 @@ func openAIStreamDataStartsClientOutput(data, eventType string) bool {
 	if trimmed == "" {
 		return false
 	}
-	field := ""
-	switch strings.TrimSpace(eventType) {
+	eventType = strings.TrimSpace(eventType)
+	switch eventType {
 	case "response.failed":
 		return false
 	case "error":
@@ -1431,22 +1448,19 @@ func openAIStreamDataStartsClientOutput(data, eventType string) bool {
 		// （content_policy / invalid_request 等）维持原样转发，保留上游错误细节。
 		payload := []byte(trimmed)
 		return !openAIStreamFailedEventShouldFailover(payload, extractOpenAISSEErrorMessage(payload))
-	case "response.output_item.added", "response.content_part.added", "response.reasoning_summary_part.added",
+	case "response.output_item.added", "response.output_item.done", "response.content_part.added", "response.reasoning_summary_part.added",
 		"response.content_part.done", "response.reasoning_summary_part.done":
 		return openAIStreamAddedEventStartsClientOutput([]byte(trimmed), eventType)
-	case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
-		"response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.refusal.delta":
-		field = "delta"
-	case "response.output_text.done", "response.reasoning_summary_text.done", "response.reasoning_text.done":
-		field = "text"
-	case "response.refusal.done":
-		field = "refusal"
 	}
-	if field != "" && gjson.Valid(trimmed) {
+	if field, ok := openAIStreamClientTextField[eventType]; ok && gjson.Valid(trimmed) {
 		value := gjson.Get(trimmed, field)
-		return value.Type != gjson.String || value.String() != ""
+		return value.Type != gjson.String || openAIStreamTextStartsOutput(eventType, value.String())
 	}
 	return !openAIStreamEventIsMetadata(eventType)
+}
+
+func openAIStreamPartHasVisibleOutput(part gjson.Result) bool {
+	return strings.TrimSpace(part.Get("text").String()) != "" || strings.TrimSpace(part.Get("transcript").String()) != ""
 }
 
 func openAIStreamItemHasVisibleOutput(item gjson.Result) bool {
@@ -1454,54 +1468,51 @@ func openAIStreamItemHasVisibleOutput(item gjson.Result) bool {
 		return true
 	}
 	for _, path := range []string{"content", "summary"} {
-		for _, part := range item.Get(path).Array() {
-			if part.Get("text").String() != "" || part.Get("transcript").String() != "" {
-				return true
-			}
+		if slices.ContainsFunc(item.Get(path).Array(), openAIStreamPartHasVisibleOutput) {
+			return true
 		}
 	}
 	return false
+}
+
+// 完成类事件 → 可见内容字段；delta 事件统一读 delta。
+var openAIStreamVisibleTextField = map[string]string{
+	"response.output_text.done":                    "text",
+	"response.reasoning_summary_text.done":         "text",
+	"response.reasoning_text.done":                 "text",
+	"response.audio_transcript.done":               "text",
+	"response.function_call_arguments.done":        "arguments",
+	"response.custom_tool_call_input.done":         "input",
+	"response.image_generation_call.partial_image": "partial_image_b64",
 }
 
 // Structural progress can commit an attempt and disarm first-output failover,
 // but TTFT should start only when the stream carries content a client can use.
 func openAIStreamDataStartsVisibleOutput(data, eventType string) bool {
 	trimmed := strings.TrimSpace(data)
-	if trimmed == "" || trimmed == "[DONE]" || !gjson.Valid(trimmed) {
+	// 空串与 [DONE] 都不是合法 JSON。
+	if !gjson.Valid(trimmed) {
 		return false
 	}
 	eventType = strings.TrimSpace(eventType)
 	if eventType == "" {
 		eventType = strings.TrimSpace(gjson.Get(trimmed, "type").String())
 	}
+	field := openAIStreamVisibleTextField[eventType]
 	if strings.HasSuffix(eventType, ".delta") {
-		delta := gjson.Get(trimmed, "delta")
-		return delta.Exists() && delta.String() != ""
+		field = "delta"
+	}
+	if field != "" {
+		return openAIStreamTextStartsOutput(eventType, gjson.Get(trimmed, field).String())
 	}
 	switch eventType {
-	case "response.output_text.done",
-		"response.reasoning_summary_text.done",
-		"response.reasoning_text.done",
-		"response.audio_transcript.done":
-		return gjson.Get(trimmed, "text").String() != ""
-	case "response.function_call_arguments.done":
-		return gjson.Get(trimmed, "arguments").String() != ""
-	case "response.custom_tool_call_input.done":
-		return gjson.Get(trimmed, "input").String() != ""
-	case "response.image_generation_call.partial_image":
-		return gjson.Get(trimmed, "partial_image_b64").String() != ""
 	case "response.content_part.added", "response.content_part.done",
 		"response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
-		part := gjson.Get(trimmed, "part")
-		return part.Get("text").String() != "" || part.Get("transcript").String() != ""
+		return openAIStreamPartHasVisibleOutput(gjson.Get(trimmed, "part"))
 	case "response.output_item.added", "response.output_item.done":
 		return openAIStreamItemHasVisibleOutput(gjson.Get(trimmed, "item"))
 	case "response.completed", "response.done":
-		for _, item := range gjson.Get(trimmed, "response.output").Array() {
-			if openAIStreamItemHasVisibleOutput(item) {
-				return true
-			}
-		}
+		return slices.ContainsFunc(gjson.Get(trimmed, "response.output").Array(), openAIStreamItemHasVisibleOutput)
 	}
 	return false
 }
