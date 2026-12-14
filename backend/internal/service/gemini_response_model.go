@@ -207,14 +207,28 @@ func geminiResponseModelsMatch(sentModel, responseModel string) bool {
 	if sentModel == responseModel {
 		return true
 	}
-	// 只允许同一 Gemini 名称的 latest 或日期展开；显式请求的不同日期版本不互认。
 	sentAlias := strings.TrimSuffix(sentModel, "-latest")
+	if geminiRuntimeAliasMatches(sentAlias, responseModel) {
+		return true
+	}
+	// 其他响应只允许同一 Gemini 名称的 latest 或日期展开，显式请求的不同日期版本不互认。
 	responseAlias := strings.TrimSuffix(responseModel, "-latest")
 	if !strings.HasPrefix(sentAlias, "gemini-") || !strings.HasPrefix(responseAlias, "gemini-") {
 		return false
 	}
 	return sentAlias == responseAlias || sentAlias == geminiModelWithoutDate(responseAlias) ||
 		geminiModelWithoutDate(sentAlias) == responseAlias
+}
+
+func geminiRuntimeAliasMatches(sentAlias, responseModel string) bool {
+	switch strings.TrimPrefix(responseModel, "google/") {
+	case "gemini-4-carbon-ps":
+		return sentAlias == "gemini-4-carbon"
+	case "gemini-4-neon-es":
+		return sentAlias == "gemini-4-neon"
+	default:
+		return false
+	}
 }
 
 func geminiModelWithoutDate(model string) string {

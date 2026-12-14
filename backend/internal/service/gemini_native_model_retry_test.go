@@ -249,6 +249,11 @@ func TestGeminiAgentRouterModelRetry_PreservesMappingAliasesAndUnknownIdentity(t
 		mismatch bool
 	}{
 		{name: "exact", sent: "gemini-4-neon", actual: "gemini-4-neon"},
+		{name: "carbon runtime", sent: "gemini-4-carbon", actual: "google/gemini-4-carbon-ps"},
+		{name: "neon runtime", sent: "gemini-4-neon", actual: "google/gemini-4-neon-es"},
+		{name: "bare carbon runtime", sent: "gemini-4-carbon", actual: "gemini-4-carbon-ps"},
+		{name: "bare neon runtime", sent: "gemini-4-neon", actual: "gemini-4-neon-es"},
+		{name: "latest runtime mixed case", sent: "gemini-4-neon-latest", actual: "Google/Gemini-4-Neon-ES"},
 		{name: "case and whitespace", sent: "gemini-4-neon", actual: " GEMINI-4-NEON "},
 		{name: "latest alias", sent: "gemini-4-neon-latest", actual: "gemini-4-neon"},
 		{name: "dated month", sent: "gemini-4-neon-latest", actual: "gemini-4-neon-05-2026"},
@@ -258,6 +263,12 @@ func TestGeminiAgentRouterModelRetry_PreservesMappingAliasesAndUnknownIdentity(t
 		{name: "missing", sent: "gemini-4-neon"},
 		{name: "empty", sent: "gemini-4-neon", actual: " "},
 		{name: "non string", sent: "gemini-4-neon", actual: 42},
+		{name: "carbon received neon", sent: "gemini-4-carbon", actual: "google/gemini-4-neon-es", mismatch: true},
+		{name: "neon received carbon", sent: "gemini-4-neon", actual: "google/gemini-4-carbon-ps", mismatch: true},
+		{name: "wrong carbon suffix", sent: "gemini-4-carbon", actual: "google/gemini-4-carbon-es", mismatch: true},
+		{name: "wrong neon suffix", sent: "gemini-4-neon", actual: "gemini-4-neon-ps", mismatch: true},
+		{name: "other provider", sent: "gemini-4-neon", actual: "other/gemini-4-neon-es", mismatch: true},
+		{name: "extra runtime suffix", sent: "gemini-4-carbon", actual: "google/gemini-4-carbon-ps-extra", mismatch: true},
 		{name: "different family", sent: "gemini-4-neon", actual: "3.1-flash-lite-05-2026", mismatch: true},
 		{name: "different tier", sent: "gemini-2.5-flash", actual: "gemini-2.5-flash-lite", mismatch: true},
 		{name: "different pinned date", sent: "gemini-4-neon-05-2026", actual: "gemini-4-neon-06-2026", mismatch: true},
@@ -297,15 +308,14 @@ func TestGeminiAgentRouterModelRetry_PreservesMappingAliasesAndUnknownIdentity(t
 				}
 				require.NoError(t, err)
 				require.Equal(t, body, rec.Body.String())
+				actual, _ := tt.actual.(string)
+				require.Equal(t, strings.TrimSpace(actual), result.UpstreamResponseModel)
 				auditMismatch := upstreamModelMismatch(result.UpstreamModel, result.UpstreamResponseModel)
 				if result.UpstreamResponseModel != "" {
 					require.NotNil(t, auditMismatch)
 					require.False(t, *auditMismatch, "已认可的 Gemini 别名不得在用量审计里误报不匹配")
 				} else {
 					require.Nil(t, auditMismatch)
-				}
-				if tt.actual == nil || tt.actual == 42 || tt.actual == " " {
-					require.Empty(t, result.UpstreamResponseModel)
 				}
 				if tt.mapped != "" {
 					require.Equal(t, tt.mapped, result.UpstreamModel)
