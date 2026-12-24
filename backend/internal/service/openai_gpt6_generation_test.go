@@ -252,4 +252,39 @@ func TestOpenAIGatewayService_OAuthPassthrough_CompactFallbackToGPT63EnforcesPer
 		require.Len(t, upstream.bodies, 1)
 		require.Equal(t, http.StatusForbidden, rec.Code)
 	})
+
+	t.Run("denies persistent effort on SSE fallback without leaking text/event-stream header", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(nil))
+		c.Request.Header.Set("User-Agent", "codex_cli_rs/0.177.3")
+		c.Request.Header.Set("Content-Type", "application/json")
+		MarkOpenAINativeCompactionV2(c)
+
+		failedSSE := "event: response.failed\n" +
+			`data: {"type":"response.failed","response":{"id":"resp_fail","model":"gpt-6-astra","status":"failed","error":{"code":"model_not_found","message":"model not found"}}}` + "\n\n"
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_fail"}},
+				Body:       io.NopCloser(strings.NewReader(failedSSE)),
+			},
+		}}
+
+		svc := &OpenAIGatewayService{
+			cfg:          &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"}},
+			httpUpstream: upstream,
+		}
+		ctx := WithOpenAIReasoningEffortPolicy(context.Background(), "high", nil, ReasoningEffortOverLimitDeny)
+		body := []byte(`{"model":"gpt-6-astra","stream":true,"instructions":"compact","reasoning":{"effort":"disabled"},"input":[{"type":"compaction_trigger"}]}`)
+
+		result, err := svc.Forward(ctx, c, newTestAccount(), body)
+		require.Nil(t, result)
+		require.Error(t, err)
+		require.True(t, IsReasoningEffortPolicyDenied(err))
+		require.Len(t, upstream.bodies, 1)
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+		require.NotContains(t, rec.Header().Get("Content-Type"), "text/event-stream")
+	})
 }

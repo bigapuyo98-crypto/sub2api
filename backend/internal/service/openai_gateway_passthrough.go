@@ -137,6 +137,7 @@ func applyOpenAIPassthroughGPT63PersistentCeiling(
 	cappedBody, changed, ceilingErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, targetModel, body)
 	if ceilingErr != nil {
 		if IsReasoningEffortPolicyDenied(ceilingErr) {
+			clearUnwrittenOpenAIResponsesSSEHeaders(c)
 			writeOpenAIReasoningEffortPolicyDeniedResponse(c, ceilingErr)
 		}
 		return nil, ceilingErr
@@ -546,7 +547,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			); retry {
 				cappedBody, ceilingErr := applyOpenAIPassthroughGPT63PersistentCeiling(ctx, c, account, fallbackModel, reqModel, retryBody, &reasoningEffort)
 				if ceilingErr != nil {
-					_ = resp.Body.Close()
 					return nil, ceilingErr
 				}
 				body = cappedBody

@@ -354,7 +354,7 @@ func IsGPT61TerraModelSpelling(model string) bool {
 const gpt6PlusMaxMajorGeneration = 19
 
 var (
-	gptGenerationPattern    = regexp.MustCompile(`^gpt-([1-9][0-9]*)(?:\.[0-9]+)?(?:-([a-z0-9]+(?:-[a-z0-9]+)*))?$`)
+	gptGenerationPattern    = regexp.MustCompile(`^gpt-([1-9][0-9]*)(?:\.[0-9]+)?(?:-([^-]+(?:-[^-]+)*))?$`)
 	gpt6ExcludedSubfamilies = map[string]struct{}{
 		"image":      {},
 		"audio":      {},

@@ -102,6 +102,7 @@ func TestIsGPT6OrLaterGeneration(t *testing.T) {
 		"gpt-6.3-astra-2026-12-11",
 		"gpt-6.4-astra",
 		"gpt-6.4-astra-max",
+		"gpt-6.4-astra-v1.2-max",
 		"openai/GPT-6.4-Sol-max",
 		"GPT_6.4_ASTRA",
 		"gpt-7",
