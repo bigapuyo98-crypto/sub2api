@@ -88,3 +88,67 @@ func TestGPT63AstraIdentityAndEffort(t *testing.T) {
 	require.Contains(t, CodexBaseInstructionsForModel("gpt-6.3-astra"), "based on GPT-6")
 	require.Equal(t, CodexBaseInstructionsForModel("gpt-6.3-astra"), CodexBaseInstructionsForModel("gpt-6.3-astra-2026-12-11"))
 }
+
+func TestIsGPT6OrLaterGeneration(t *testing.T) {
+	positive := []string{
+		"gpt-6",
+		"gpt-6-astra",
+		"gpt-6-sol",
+		"gpt-6-luna",
+		"gpt-6.1-sol",
+		"gpt-6.1-terra",
+		"gpt-6.2-astra",
+		"gpt-6.3-astra",
+		"gpt-6.3-astra-2026-12-11",
+		"gpt-6.4-astra",
+		"gpt-6.4-astra-max",
+		"openai/GPT-6.4-Sol-max",
+		"GPT_6.4_ASTRA",
+		"gpt-7",
+		"gpt-7-astra",
+		"gpt-19-preview",
+	}
+	for _, model := range positive {
+		require.True(t, IsGPT6OrLaterGeneration(model), "expected GPT-6+ for %q", model)
+	}
+
+	negative := []string{
+		"",
+		"   ",
+		"gpt-5",
+		"gpt-5.5",
+		"gpt-5.6-sol",
+		"gpt-4o",
+		"gpt-40",
+		"gpt-40-mini",
+		"gpt-60",
+		"gpt-20-future",
+		"gpt-06",
+		"gpt-06-astra",
+		"gpt-9999999999999999999",
+		"gpt-image-1",
+		"gpt-6-image",
+		"gpt-6.4-image-mini",
+		"gpt-6-audio",
+		"gpt-6-audio-preview",
+		"gpt-6-realtime",
+		"gpt-6.4-realtime",
+		"gpt-6-tts",
+		"gpt-6-transcribe",
+		"gpt-6-embedding",
+		"gpt-6-whisper",
+		"gpt-6-moderation",
+		"gpt-oss-120b",
+		"custom-gpt-6.4",
+		"gpt-6a",
+		"gpt-6.",
+		"gpt-6.abc",
+		"gpt-6-",
+		"gpt-6.4-",
+		"claude-opus-5-5",
+		"gemini-4-neon",
+	}
+	for _, model := range negative {
+		require.False(t, IsGPT6OrLaterGeneration(model), "expected false for %q", model)
+	}
+}

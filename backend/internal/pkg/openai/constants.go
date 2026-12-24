@@ -356,6 +356,64 @@ func IsGPT61TerraModelSpelling(model string) bool {
 	}
 }
 
+// gpt6PlusMaxMajorGeneration 约束可接受的 GPT 世代上限，避免把 gpt-40/gpt-60 等非世代编号误判为 GPT-6+。
+// ponytail: major <= 19; 当 OpenAI 推出 GPT-20 时升级上限。
+const gpt6PlusMaxMajorGeneration = 19
+
+// IsGPT6OrLaterGeneration 判断模型是否属于 GPT-6 及后续推理/对话世代（如 gpt-6、gpt-6.x、gpt-7+）。
+// 严格校验世代号边界（无前导零、6 <= major <= 19、合法 .minor/-suffix），并排除 image/audio/realtime 等专用非对话子族。
+func IsGPT6OrLaterGeneration(model string) bool {
+	canonical := CanonicalizeOpenAIModelAliasSpelling(model)
+	rest, ok := strings.CutPrefix(canonical, "gpt-")
+	if !ok || rest == "" {
+		return false
+	}
+	if rest[0] < '1' || rest[0] > '9' {
+		return false
+	}
+
+	i := 0
+	major := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		if major <= gpt6PlusMaxMajorGeneration {
+			major = major*10 + int(rest[i]-'0')
+		}
+		i++
+	}
+	if major < 6 || major > gpt6PlusMaxMajorGeneration {
+		return false
+	}
+
+	if i < len(rest) && rest[i] == '.' {
+		i++
+		minorStart := i
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			i++
+		}
+		if i == minorStart {
+			return false
+		}
+	}
+
+	if i == len(rest) {
+		return true
+	}
+	if rest[i] != '-' || i+1 == len(rest) {
+		return false
+	}
+
+	for _, seg := range strings.Split(rest[i+1:], "-") {
+		if seg == "" {
+			return false
+		}
+		switch seg {
+		case "image", "audio", "realtime", "transcribe", "tts", "embedding", "whisper", "moderation":
+			return false
+		}
+	}
+	return true
+}
+
 // RequiresResponsesForToolCalls reports models whose tool calls are only
 // available through the Responses API.
 func RequiresResponsesForToolCalls(model string) bool {

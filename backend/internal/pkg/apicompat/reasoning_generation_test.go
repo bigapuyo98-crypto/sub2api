@@ -76,3 +76,37 @@ func TestAnthropicToResponses_TemperatureStrippedForGPT6Astra(t *testing.T) {
 	require.Nil(t, resp.Temperature, "gpt-6-astra is reasoning-only: temperature must be stripped")
 	require.Nil(t, resp.TopP, "gpt-6-astra is reasoning-only: top_p must be stripped")
 }
+
+func TestAnthropicToResponses_PreservesMaxForGPT6OrLater(t *testing.T) {
+	tests := []struct {
+		name       string
+		model      string
+		thinking   *AnthropicThinking
+		effort     string
+		wantEffort string
+	}{
+		{name: "gpt-6-astra preserves max", model: "gpt-6-astra", effort: "max", wantEffort: "max"},
+		{name: "gpt-6.3-astra preserves max", model: "gpt-6.3-astra", effort: "max", wantEffort: "max"},
+		{name: "gpt-6.4-astra preserves max", model: "gpt-6.4-astra", effort: "max", wantEffort: "max"},
+		{name: "gpt-7-sol preserves max", model: "openai/GPT-7-Sol", effort: "max", wantEffort: "max"},
+		{name: "legacy gpt-5.5 maps max to xhigh", model: "gpt-5.5", effort: "max", wantEffort: "xhigh"},
+		{name: "dedicated media gpt-6-image maps max to xhigh", model: "gpt-6-image", effort: "max", wantEffort: "xhigh"},
+		{name: "disabled thinking still wins over max", model: "gpt-6.4-astra", thinking: &AnthropicThinking{Type: "disabled"}, effort: "max", wantEffort: "none"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &AnthropicRequest{
+				Model:        tc.model,
+				MaxTokens:    1024,
+				Messages:     []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"Hello"`)}},
+				Thinking:     tc.thinking,
+				OutputConfig: &AnthropicOutputConfig{Effort: tc.effort},
+			}
+			resp, err := AnthropicToResponses(req)
+			require.NoError(t, err)
+			require.NotNil(t, resp.Reasoning)
+			require.Equal(t, tc.wantEffort, resp.Reasoning.Effort)
+		})
+	}
+}

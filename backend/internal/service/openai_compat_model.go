@@ -16,6 +16,24 @@ func isOpenAIGPT6EffortSuffix(suffix string) bool {
 	}
 }
 
+func splitGPT6CompatSuffix(model string) (base string, effort string, stripped bool) {
+	if !openai.IsGPT6OrLaterGeneration(model) {
+		return "", "", false
+	}
+	canonical := openai.CanonicalizeOpenAIModelAliasSpelling(model)
+	if trimmedBase, ok := strings.CutSuffix(canonical, "-openai-compact"); ok && openai.IsGPT6OrLaterGeneration(trimmedBase) {
+		return trimmedBase, "", true
+	}
+	if idx := strings.LastIndexByte(canonical, '-'); idx > 0 {
+		trimmedBase := canonical[:idx]
+		suffix := canonical[idx+1:]
+		if isOpenAIGPT6EffortSuffix(suffix) && openai.IsGPT6OrLaterGeneration(trimmedBase) {
+			return trimmedBase, suffix, true
+		}
+	}
+	return "", "", false
+}
+
 func NormalizeOpenAICompatRequestedModel(model string) string {
 	if base := openai.GPT63ModelID(model); base != "" {
 		canonical := openai.CanonicalizeOpenAIModelAliasSpelling(model)
@@ -33,6 +51,9 @@ func NormalizeOpenAICompatRequestedModel(model string) string {
 	if openai.IsGPT61SolModelSpelling(model) {
 		return "gpt-6.1-sol"
 	}
+	if base, _, stripped := splitGPT6CompatSuffix(model); stripped {
+		return base
+	}
 	trimmed := strings.TrimSpace(model)
 	if trimmed == "" {
 		return ""
@@ -46,7 +67,7 @@ func NormalizeOpenAICompatRequestedModel(model string) string {
 }
 
 func applyOpenAICompatModelNormalization(req *apicompat.AnthropicRequest) {
-	if req != nil && (openai.GPT63ModelID(req.Model) != "" || openai.GPT62ModelID(req.Model) != "" || openai.IsGPT61SolModelSpelling(req.Model) || openai.IsGPT61TerraModelSpelling(req.Model)) {
+	if req != nil && openai.IsGPT6OrLaterGeneration(req.Model) {
 		canonical := openai.CanonicalizeOpenAIModelAliasSpelling(req.Model)
 		baseModel := NormalizeOpenAICompatRequestedModel(req.Model)
 		if effort, ok := strings.CutPrefix(canonical, baseModel+"-"); ok && isOpenAIGPT6EffortSuffix(effort) {
@@ -54,7 +75,7 @@ func applyOpenAICompatModelNormalization(req *apicompat.AnthropicRequest) {
 			if req.OutputConfig == nil {
 				req.OutputConfig = &apicompat.AnthropicOutputConfig{}
 			}
-			if req.OutputConfig.Effort == "" {
+			if strings.TrimSpace(req.OutputConfig.Effort) == "" {
 				req.OutputConfig.Effort = effort
 			}
 			return
