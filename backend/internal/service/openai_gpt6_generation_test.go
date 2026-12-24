@@ -1,9 +1,17 @@
 package service
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -94,6 +102,19 @@ func TestOpenAICompatModelNormalization_FutureGPT6Suffixes(t *testing.T) {
 		require.Equal(t, "gpt-6.4-astra-preview", NormalizeOpenAICompatRequestedModel("gpt-6.4-astra-preview"))
 		require.Equal(t, "gpt-6-image-max", NormalizeOpenAICompatRequestedModel("gpt-6-image-max"))
 		require.Equal(t, "gpt-6.4-astra", NormalizeOpenAICompatRequestedModel("gpt-6.4-astra-openai-compact"))
+
+		compactReq := &apicompat.AnthropicRequest{Model: "gpt-6.4-astra-openai-compact"}
+		applyOpenAICompatModelNormalization(compactReq)
+		require.Equal(t, "gpt-6.4-astra", compactReq.Model)
+		require.Nil(t, compactReq.OutputConfig)
+
+		compactWithEffort := &apicompat.AnthropicRequest{
+			Model:        "gpt-6.4-astra-openai-compact",
+			OutputConfig: &apicompat.AnthropicOutputConfig{Effort: "max"},
+		}
+		applyOpenAICompatModelNormalization(compactWithEffort)
+		require.Equal(t, "gpt-6.4-astra", compactWithEffort.Model)
+		require.Equal(t, "max", compactWithEffort.OutputConfig.Effort)
 	})
 
 	t.Run("normalizeOpenAIReasoningEffortForModel preserves max for 6.3+ and folds legacy 5.5", func(t *testing.T) {
@@ -101,5 +122,134 @@ func TestOpenAICompatModelNormalization_FutureGPT6Suffixes(t *testing.T) {
 		require.Equal(t, "max", normalizeOpenAIReasoningEffortForModel("max", "gpt-6.4-astra"))
 		require.Equal(t, "max", normalizeOpenAIReasoningEffortForModel("max", "gpt-7-astra"))
 		require.Equal(t, "xhigh", normalizeOpenAIReasoningEffortForModel("max", "gpt-5.5"))
+	})
+}
+
+func TestWithOpenAIReasoningEffortPolicyForMessages_HonorsModelEffortSuffix(t *testing.T) {
+	t.Run("model effort suffix retains ceiling and denies over-limit max", func(t *testing.T) {
+		rawMessagesBody := []byte(`{"model":"gpt-6-astra-max","max_tokens":1024,"messages":[{"role":"user","content":"Hello"}]}`)
+		ctx := WithOpenAIReasoningEffortPolicyForMessages(context.Background(), rawMessagesBody, "high", nil, ReasoningEffortOverLimitDeny)
+
+		responsesBody := []byte(`{"model":"gpt-6-astra","reasoning":{"effort":"max"}}`)
+		_, _, err := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, responsesBody)
+		require.Error(t, err)
+		require.True(t, IsReasoningEffortPolicyDenied(err))
+	})
+
+	t.Run("future GPT-6.4 effort suffix retains ceiling and mappings", func(t *testing.T) {
+		rawMessagesBody := []byte(`{"model":"gpt-6.4-astra-max","max_tokens":1024,"messages":[{"role":"user","content":"Hello"}]}`)
+		mappings := []ReasoningEffortMapping{{From: "max", To: "high"}}
+		ctx := WithOpenAIReasoningEffortPolicyForMessages(context.Background(), rawMessagesBody, "high", mappings, ReasoningEffortOverLimitDeny)
+
+		responsesBody := []byte(`{"model":"gpt-6.4-astra","reasoning":{"effort":"max"}}`)
+		updated, changed, err := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, responsesBody)
+		require.NoError(t, err)
+		require.True(t, changed)
+		require.Equal(t, "high", gjson.GetBytes(updated, "reasoning.effort").String())
+	})
+
+	t.Run("compact suffix without explicit effort still preserves ordinary bridge default", func(t *testing.T) {
+		rawMessagesBody := []byte(`{"model":"gpt-6.4-astra-openai-compact","max_tokens":1024,"messages":[{"role":"user","content":"Hello"}]}`)
+		ctx := WithOpenAIReasoningEffortPolicyForMessages(context.Background(), rawMessagesBody, "low", nil, ReasoningEffortOverLimitDeny)
+
+		responsesBody := []byte(`{"model":"gpt-6.4-astra","reasoning":{"effort":"medium"}}`)
+		updated, changed, err := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, responsesBody)
+		require.NoError(t, err)
+		require.False(t, changed)
+		require.Equal(t, "medium", gjson.GetBytes(updated, "reasoning.effort").String())
+	})
+}
+
+func TestOpenAIGatewayService_OAuthPassthrough_CompactFallbackToGPT63EnforcesPersistentCeiling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	newTestAccount := func() *Account {
+		return &Account{
+			ID:          44,
+			Name:        "openai-oauth-compact-gpt63-ceiling",
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Concurrency: 1,
+			Credentials: map[string]any{
+				"access_token":       "oauth-token",
+				"chatgpt_account_id": "chatgpt-acc",
+			},
+			Extra:       map[string]any{"openai_passthrough": true},
+			Status:      StatusActive,
+			Schedulable: true,
+		}
+	}
+
+	t.Run("downgrades persistent effort and updates forward result when falling back to gpt-6.3-astra", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(nil))
+		c.Request.Header.Set("User-Agent", "codex_cli_rs/0.177.3")
+		c.Request.Header.Set("Content-Type", "application/json")
+		MarkOpenAINativeCompactionV2(c)
+
+		failedSSE := "event: response.failed\n" +
+			`data: {"type":"response.failed","response":{"id":"resp_fail","model":"gpt-6-astra","status":"failed","error":{"code":"model_not_found","message":"model not found"}}}` + "\n\n"
+		succeededSSE := "event: response.completed\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_ok","model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":8,"output_tokens":3}}}` + "\n\n"
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_fail"}},
+				Body:       io.NopCloser(strings.NewReader(failedSSE)),
+			},
+			{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_ok"}},
+				Body:       io.NopCloser(strings.NewReader(succeededSSE)),
+			},
+		}}
+
+		svc := &OpenAIGatewayService{
+			cfg:          &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"}},
+			httpUpstream: upstream,
+		}
+		ctx := WithOpenAIReasoningEffortPolicy(context.Background(), "high", nil, ReasoningEffortOverLimitDowngrade)
+		body := []byte(`{"model":"gpt-6-astra","stream":true,"instructions":"compact","reasoning":{"effort":"disabled"},"input":[{"type":"compaction_trigger"}]}`)
+
+		result, err := svc.Forward(ctx, c, newTestAccount(), body)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.Len(t, upstream.bodies, 2)
+		require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.bodies[1], "model").String())
+		require.Equal(t, "high", gjson.GetBytes(upstream.bodies[1], "reasoning.effort").String())
+		require.NotNil(t, result.ReasoningEffort)
+		require.Equal(t, "high", *result.ReasoningEffort)
+	})
+
+	t.Run("denies persistent effort before retrying when over_limit is deny", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(nil))
+		c.Request.Header.Set("User-Agent", "codex_cli_rs/0.177.3")
+		c.Request.Header.Set("Content-Type", "application/json")
+		MarkOpenAINativeCompactionV2(c)
+
+		upstream := &httpUpstreamRecorder{responses: []*http.Response{
+			{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"model_not_found","message":"model not found"}}`)),
+			},
+		}}
+
+		svc := &OpenAIGatewayService{
+			cfg:          &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"}},
+			httpUpstream: upstream,
+		}
+		ctx := WithOpenAIReasoningEffortPolicy(context.Background(), "high", nil, ReasoningEffortOverLimitDeny)
+		body := []byte(`{"model":"gpt-6-astra","stream":true,"instructions":"compact","reasoning":{"effort":"disabled"},"input":[{"type":"compaction_trigger"}]}`)
+
+		result, err := svc.Forward(ctx, c, newTestAccount(), body)
+		require.Nil(t, result)
+		require.Error(t, err)
+		require.True(t, IsReasoningEffortPolicyDenied(err))
+		require.Len(t, upstream.bodies, 1)
+		require.Equal(t, http.StatusForbidden, rec.Code)
 	})
 }

@@ -126,6 +126,30 @@ func restoreOpenAIResponsesClientToolPayload(c *gin.Context, payload []byte) ([]
 	return restored, err
 }
 
+func applyOpenAIPassthroughGPT63PersistentCeiling(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	targetModel, reqModel string,
+	body []byte,
+	reasoningEffort **string,
+) ([]byte, error) {
+	cappedBody, changed, ceilingErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, targetModel, body)
+	if ceilingErr != nil {
+		if IsReasoningEffortPolicyDenied(ceilingErr) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, ceilingErr)
+		}
+		return nil, ceilingErr
+	}
+	if changed {
+		body = cappedBody
+		if reasoningEffort != nil {
+			*reasoningEffort = extractOpenAIReasoningEffortFromBody(body, targetModel, reqModel)
+		}
+	}
+	return body, nil
+}
+
 func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	ctx context.Context,
 	c *gin.Context,
@@ -258,14 +282,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	if policyModel == "" {
 		policyModel = reqModel
 	}
-	if cappedBody, changed, ceilingErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, policyModel, body); ceilingErr != nil {
-		if IsReasoningEffortPolicyDenied(ceilingErr) {
-			writeOpenAIReasoningEffortPolicyDeniedResponse(c, ceilingErr)
-		}
+	if cappedBody, ceilingErr := applyOpenAIPassthroughGPT63PersistentCeiling(ctx, c, account, policyModel, reqModel, body, &reasoningEffort); ceilingErr != nil {
 		return nil, ceilingErr
-	} else if changed {
+	} else {
 		body = cappedBody
-		reasoningEffort = extractOpenAIReasoningEffortFromBody(body, policyModel, reqModel)
 	}
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, policyModel, body)
 	if policyErr != nil {
@@ -452,9 +472,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried,
 			); retry {
+				cappedBody, ceilingErr := applyOpenAIPassthroughGPT63PersistentCeiling(ctx, c, account, fallbackModel, reqModel, retryBody, &reasoningEffort)
+				if ceilingErr != nil {
+					return nil, ceilingErr
+				}
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
-				body = retryBody
+				body = cappedBody
 				compactModelFallbackRetried = true
 				SetOpsUpstreamModel(c, fallbackModel)
 				logger.LegacyPrintf(
@@ -520,8 +544,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 				c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 			); retry {
-				body = retryBody
-				upstreamPassthroughModel = fallbackModel
+				cappedBody, ceilingErr := applyOpenAIPassthroughGPT63PersistentCeiling(ctx, c, account, fallbackModel, reqModel, retryBody, &reasoningEffort)
+				if ceilingErr != nil {
+					_ = resp.Body.Close()
+					return nil, ceilingErr
+				}
+				body = cappedBody
 				compactModelFallbackRetried = true
 				continue
 			}
@@ -547,7 +575,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					httpStateRetryAttempts++
 					logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] HTTP 200 Responses state retry account_id=%d attempt=%d/%d rewritten=%v", account.ID, httpStateRetryAttempts, maxOpenAIResponsesStateRetries, sig.changed)
 				}
-				beginUpstreamResponseModelObservation(c)
 				continue
 			}
 			return nil, handleErr

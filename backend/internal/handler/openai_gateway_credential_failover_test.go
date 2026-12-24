@@ -224,6 +224,31 @@ func TestGatewayChatInferenceExhaustionRestoresRetryAfter(t *testing.T) {
 	require.Equal(t, "45", recorder.Header().Get("Retry-After"))
 }
 
+func TestGatewayChatFailoverExhausted_GeminiUnsupportedClientKeepaliveUsesSSE(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	service.MarkOpenAICompactClientStream(c)
+
+	stop := service.StartOpenAICompactSSEKeepalive(c, 5*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return c.Writer.Written()
+	}, time.Second, 2*time.Millisecond)
+	stop()
+	require.Equal(t, -1, service.OpenAICompactKeepaliveAdjustedWrittenSize(c))
+
+	(&GatewayHandler{}).handleCCFailoverExhausted(c, &service.UpstreamFailoverError{
+		StatusCode:   http.StatusBadRequest,
+		Reason:       service.GeminiUnsupportedClientReason,
+		ResponseBody: []byte(`{"error":{"message":"unsupported client"}}`),
+	}, true)
+
+	body := recorder.Body.String()
+	require.Contains(t, body, "data: {\"type\":\"error\"")
+	require.Contains(t, body, "unsupported client")
+}
+
 func TestCredentialFailoverExhaustionReturnsFixedSafe503(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()

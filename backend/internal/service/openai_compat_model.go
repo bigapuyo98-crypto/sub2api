@@ -34,25 +34,35 @@ func splitGPT6CompatSuffix(model string) (base string, effort string, stripped b
 	return "", "", false
 }
 
-func NormalizeOpenAICompatRequestedModel(model string) string {
-	if base := openai.GPT63ModelID(model); base != "" {
-		canonical := openai.CanonicalizeOpenAIModelAliasSpelling(model)
-		if suffix, ok := strings.CutPrefix(canonical, base+"-"); ok && !isOpenAIGPT6EffortSuffix(suffix) && suffix != "openai-compact" {
-			return canonical
-		}
-		return base
-	}
-	if base := openai.GPT62ModelID(model); base != "" {
-		return base
-	}
-	if openai.IsGPT61TerraModelSpelling(model) {
-		return "gpt-6.1-terra"
-	}
-	if openai.IsGPT61SolModelSpelling(model) {
-		return "gpt-6.1-sol"
+func normalizeKnownGPT6CompatModel(model string) (string, bool) {
+	if !openai.IsGPT6OrLaterGeneration(model) {
+		return "", false
 	}
 	if base, _, stripped := splitGPT6CompatSuffix(model); stripped {
-		return base
+		return base, true
+	}
+	if openai.GPT63ModelID(model) != "" || openai.GPT62ModelID(model) != "" ||
+		openai.IsGPT61TerraModelSpelling(model) || openai.IsGPT61SolModelSpelling(model) {
+		return openai.CanonicalizeOpenAIModelAliasSpelling(model), true
+	}
+	return "", false
+}
+
+// extractOpenAICompatModelExplicitEffort 返回客户端在模型名后缀中显式指定的推理强度（如 gpt-6-astra-max、gpt-5.4-xhigh）。
+func extractOpenAICompatModelExplicitEffort(model string) string {
+	if _, effort, stripped := splitGPT6CompatSuffix(model); stripped && effort != "" {
+		return effort
+	}
+	_, derivedEffort, ok := splitOpenAICompatReasoningModel(model)
+	if ok {
+		return openAIReasoningEffortToClaudeOutputEffort(derivedEffort)
+	}
+	return ""
+}
+
+func NormalizeOpenAICompatRequestedModel(model string) string {
+	if normalized, ok := normalizeKnownGPT6CompatModel(model); ok {
+		return normalized
 	}
 	trimmed := strings.TrimSpace(model)
 	if trimmed == "" {
@@ -67,22 +77,19 @@ func NormalizeOpenAICompatRequestedModel(model string) string {
 }
 
 func applyOpenAICompatModelNormalization(req *apicompat.AnthropicRequest) {
-	if req != nil && openai.IsGPT6OrLaterGeneration(req.Model) {
-		canonical := openai.CanonicalizeOpenAIModelAliasSpelling(req.Model)
-		baseModel := NormalizeOpenAICompatRequestedModel(req.Model)
-		if effort, ok := strings.CutPrefix(canonical, baseModel+"-"); ok && isOpenAIGPT6EffortSuffix(effort) {
-			req.Model = baseModel
+	if req == nil {
+		return
+	}
+	if baseModel, effort, stripped := splitGPT6CompatSuffix(req.Model); stripped {
+		req.Model = baseModel
+		if effort != "" {
 			if req.OutputConfig == nil {
 				req.OutputConfig = &apicompat.AnthropicOutputConfig{}
 			}
 			if strings.TrimSpace(req.OutputConfig.Effort) == "" {
 				req.OutputConfig.Effort = effort
 			}
-			return
 		}
-	}
-
-	if req == nil {
 		return
 	}
 

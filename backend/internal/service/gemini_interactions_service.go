@@ -252,12 +252,8 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(
 					Kind:               "retry",
 					Message:            upstreamMsg,
 				})
-				timer := time.NewTimer(geminiBackoffDelay(attempt))
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-					return nil, "", ctx.Err()
+				if err := sleepWithContext(ctx, geminiBackoffDelay(attempt)); err != nil {
+					return nil, "", err
 				}
 				continue
 			}

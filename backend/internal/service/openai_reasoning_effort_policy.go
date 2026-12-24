@@ -450,10 +450,15 @@ func WithOpenAIReasoningEffortPolicy(ctx context.Context, maxEffort string, mapp
 }
 
 // WithOpenAIReasoningEffortPolicyForMessages preserves ordinary bridge defaults,
-// but retains ceilings and none mappings for explicitly disabled thinking.
+// while retaining ceilings and mappings for explicit output_config.effort,
+// model effort suffixes (e.g. gpt-6-astra-max), or disabled thinking.
 func WithOpenAIReasoningEffortPolicyForMessages(ctx context.Context, body []byte, maxEffort string, mappings []ReasoningEffortMapping, overLimit string) context.Context {
 	effort := gjson.GetBytes(body, "output_config.effort")
-	if effort.Type != gjson.String || strings.TrimSpace(effort.String()) == "" {
+	explicitEffort := effort.Type == gjson.String && strings.TrimSpace(effort.String()) != ""
+	if !explicitEffort {
+		explicitEffort = extractOpenAICompatModelExplicitEffort(gjson.GetBytes(body, "model").String()) != ""
+	}
+	if !explicitEffort {
 		if gjson.GetBytes(body, "thinking.type").String() != "disabled" {
 			maxEffort = ""
 		}

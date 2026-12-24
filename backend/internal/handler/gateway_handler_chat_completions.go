@@ -688,7 +688,7 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
 		message := service.ExtractUpstreamErrorMessage(lastErr.ResponseBody)
 		service.SetOpsUpstreamError(c, statusCode, message, "")
 		copyGeminiFailoverRequestID(c, lastErr.ResponseHeaders)
-		h.chatCompletionsErrorResponse(c, statusCode, "upstream_error", message)
+		writeError(statusCode, "upstream_error", message)
 		return
 	}
 	if lastErr != nil && service.IsOpenAISilentRefusalErrorBody(lastErr.ResponseBody) {
