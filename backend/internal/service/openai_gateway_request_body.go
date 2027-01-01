@@ -510,6 +510,17 @@ func isOpenAIEncryptedContentRejectionPayload(payload []byte) bool {
 		(strings.Contains(message, "could not be verified") || strings.Contains(message, "could not be decrypted"))
 }
 
+// isOpenAIUnclassifiedInvalidRequestPayload 识别中转商把跨资源密文失效包装成的通用 400：
+// code=invalid_request_unclassified 且文案为固定的 "Invalid request. Please check your input parameters."。
+// 该文案不携带字段信息，调用方还须确认请求 input 确实携带 encrypted_content 才按密文失效恢复处理。
+func isOpenAIUnclassifiedInvalidRequestPayload(payload []byte) bool {
+	if extractOpenAIResponsesErrorCode(payload) != "invalid_request_unclassified" {
+		return false
+	}
+	message := strings.ToLower(strings.TrimSpace(extractOpenAIResponsesErrorMessage(payload)))
+	return strings.HasPrefix(message, "invalid request. please check your input parameters")
+}
+
 func isOpenAIResponsesStateRecoveryPayload(payload []byte) bool {
 	if isOpenAIEncryptedContentRejectionPayload(payload) {
 		return true

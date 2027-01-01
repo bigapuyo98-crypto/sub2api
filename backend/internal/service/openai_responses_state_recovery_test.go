@@ -683,3 +683,57 @@ func TestStripOpenAIResponsesInlineState_CustomToolCallAndEmptyReasoning(t *test
 	require.Equal(t, "call_c", gjson.GetBytes(rewritten, "input.0.call_id").String())
 	require.Equal(t, "echo hi", gjson.GetBytes(rewritten, "input.0.input").String())
 }
+
+const unclassifiedInvalidRequestError = `{"error":{"code":"invalid_request_unclassified","message":"Invalid request. Please check your input parameters. [trace_id=fixture code=30000]","type":"invalid_request_error"}}`
+
+func TestOpenAIGatewayService_StateRecoveryUnclassifiedInvalidRequestEncryptedContent(t *testing.T) {
+	svc, c, account, upstream, recorder := newStateRecoveryForward(t, false,
+		stateRecoveryResponse(http.StatusBadRequest, unclassifiedInvalidRequestError),
+		stateRecoverySuccess(), stateRecoverySuccess())
+	body, err := sjson.SetBytes([]byte(stateRecoveryInput), "prompt_cache_key", "unclassified-invalid-request-session")
+	require.NoError(t, err)
+
+	result, err := svc.Forward(context.Background(), c, account, body)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.bodies, 2)
+	require.Equal(t, "fixture-cipher", gjson.GetBytes(upstream.bodies[0], "input.0.encrypted_content").String())
+	require.False(t, gjson.GetBytes(upstream.bodies[1], "input.0.encrypted_content").Exists())
+	require.Equal(t, "keep reasoning summary", gjson.GetBytes(upstream.bodies[1], "input.0.summary.0.text").String())
+	require.Equal(t, "keep answer", gjson.GetBytes(upstream.bodies[1], "input.1.content.0.text").String())
+	require.Equal(t, http.StatusOK, recorder.Code)
+
+	next, _ := gin.CreateTestContext(httptest.NewRecorder())
+	next.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	SetOpenAIClientTransport(next, OpenAIClientTransportHTTP)
+	_, err = svc.Forward(context.Background(), next, account, body)
+	require.NoError(t, err)
+	require.Len(t, upstream.bodies, 3, "next turn should strip the rejected ciphertext before its first upstream request")
+	require.False(t, gjson.GetBytes(upstream.bodies[2], "input.0.encrypted_content").Exists())
+}
+
+func TestOpenAIGatewayService_StateRecoveryUnclassifiedInvalidRequestBoundaries(t *testing.T) {
+	const noEncryptedInput = `{"model":"gpt-5","stream":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`
+	for _, tc := range []struct {
+		name        string
+		errorBodies []string
+		body        string
+		wantBodies  int
+	}{
+		{"without encrypted content", []string{unclassifiedInvalidRequestError}, noEncryptedInput, 1},
+		{"other error code", []string{`{"error":{"code":"invalid_request_error","message":"Invalid request. Please check your input parameters. [trace_id=fixture code=30000]","type":"invalid_request_error"}}`}, stateRecoveryInput, 1},
+		{"specific message", []string{`{"error":{"code":"invalid_request_unclassified","message":"Invalid request. Unsupported parameter: foo","type":"invalid_request_error"}}`}, stateRecoveryInput, 1},
+		{"retry once only", []string{unclassifiedInvalidRequestError, unclassifiedInvalidRequestError}, stateRecoveryInput, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			responses := make([]*http.Response, 0, len(tc.errorBodies))
+			for _, errorBody := range tc.errorBodies {
+				responses = append(responses, stateRecoveryResponse(http.StatusBadRequest, errorBody))
+			}
+			svc, c, account, upstream, _ := newStateRecoveryForward(t, false, responses...)
+			_, _ = svc.Forward(context.Background(), c, account, []byte(tc.body))
+			require.Len(t, upstream.bodies, tc.wantBodies)
+		})
+	}
+}

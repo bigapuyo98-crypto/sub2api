@@ -1285,7 +1285,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				(upstreamCode == "thinking_signature_invalid" &&
 					strings.Contains(upstreamMsg, "The encrypted content") &&
 					strings.Contains(upstreamMsg, "could not be verified") &&
-					strings.Contains(upstreamMsg, "could not be decrypted or parsed"))
+					strings.Contains(upstreamMsg, "could not be decrypted or parsed")) ||
+				// 中转商把跨资源密文失效包装成通用 400；只在请求确实携带 encrypted_content 时按密文失效恢复，避免吞掉真正的参数错误。
+				(resp.StatusCode == http.StatusBadRequest &&
+					isOpenAIUnclassifiedInvalidRequestPayload(respBody) &&
+					len(collectOpenAIEncryptedContentDigestsRaw(body)) > 0)
 			apiKeyStateRecovery := account.IsOpenAIApiKey() && !isOpenAIResponsesCompactPath(c) &&
 				isOpenAIResponsesStateRecoveryError(resp.StatusCode, respBody)
 			stateRetryLimit := 1 // 保留旧有 OAuth/compact 的单次恢复预算。
